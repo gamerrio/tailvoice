@@ -1,6 +1,5 @@
 #[cfg(target_os = "linux")]
 pub mod wayland;
-pub mod viewport;
 
 use crate::config::OverlayCorner;
 use crate::media::{DecodedFrame, DecodedSticker};

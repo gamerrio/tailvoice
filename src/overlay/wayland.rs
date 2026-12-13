@@ -147,7 +147,9 @@ fn run_wayland_overlay(shared: Arc<OverlayShared>) -> Result<(), String> {
             state.last_margin = cur_settings.margin;
             state.width = desired_w;
             state.height = desired_h;
-            state.layer.set_anchor(anchor_for_corner(cur_settings.corner));
+            state
+                .layer
+                .set_anchor(anchor_for_corner(cur_settings.corner));
             state.layer.set_margin(
                 cur_settings.margin,
                 cur_settings.margin,
@@ -166,7 +168,9 @@ fn run_wayland_overlay(shared: Arc<OverlayShared>) -> Result<(), String> {
             }
             // Sleep until woken by a new sticker or 150ms for wayland events
             let guard = shared.inner.lock().unwrap();
-            let _ = shared.wakeup.wait_timeout(guard, Duration::from_millis(150));
+            let _ = shared
+                .wakeup
+                .wait_timeout(guard, Duration::from_millis(150));
         } else {
             state.draw_toasts(&toasts, cur_settings.corner, cur_settings.size);
             let _ = conn.flush();

@@ -1,4 +1,4 @@
-use crate::audio::{AudioShared, OutboundAudio};
+use crate::audio::{AudioShared, OutboundAudio, OutputResampler};
 use crate::codec::{ImaAdpcmState, FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crossbeam_channel::Sender;
 use pipewire as pw;
@@ -10,6 +10,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+
+/// PipeWire advertises a large buffer (256 ms on a typical desktop) but only
+/// invokes the playback callback again after the chunk we report has been
+/// consumed. Filling the whole buffer makes the callback fire every ~255 ms,
+/// which forces the mixer to produce a quarter second of audio in one burst
+/// and overruns the 20 ms jitter queues. Cap each callback at ~21 ms and the
+/// stream is driven at a normal audio cadence.
+const PLAYBACK_CHUNK_FRAMES: usize = 1024;
 
 pub struct PipeWireSession {
     quit_tx: pw::channel::Sender<()>,
@@ -108,9 +116,9 @@ struct CaptureState {
 
 struct PlaybackState {
     format: spa::param::audio::AudioInfoRaw,
-    frac: f64,
-    cur_48k: f32,
-    next_48k: f32,
+    resampler: OutputResampler,
+    /// Reusable monophonic block so the realtime callback does not allocate.
+    block: Vec<f32>,
 }
 
 pub fn start_pipewire_audio(
@@ -304,9 +312,8 @@ fn run_pipewire_loop(
     let shared_pb = Arc::clone(&shared);
     let pb_state = PlaybackState {
         format: Default::default(),
-        frac: 0.0,
-        cur_48k: 0.0,
-        next_48k: 0.0,
+        resampler: OutputResampler::new(1.0),
+        block: Vec::new(),
     };
 
     let _pb_listener = pb_stream
@@ -323,6 +330,8 @@ fn run_pipewire_loop(
                 return;
             }
             let _ = st.format.parse(param);
+            let rate = st.format.rate().max(8000);
+            st.resampler = OutputResampler::new(TARGET_SAMPLE_RATE as f64 / rate as f64);
         })
         .process(move |stream, st| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -332,37 +341,39 @@ fn run_pipewire_loop(
             if datas.is_empty() {
                 return;
             }
-            let channels = st.format.channels().max(2) as usize;
-            let out_rate = st.format.rate().max(8000);
+            let channels = match st.format.channels() {
+                0 => 2,
+                n => n as usize,
+            };
             let stride = 4 * channels;
             let data = &mut datas[0];
-            let n_frames = if let Some(slice) = data.data() {
-                // Keep playback chunks crisp (~10ms-20ms max if buffer is huge)
-                let max_frames = slice.len() / stride;
-                let step = (TARGET_SAMPLE_RATE as f64) / (out_rate as f64);
-                for f in 0..max_frames {
-                    let s = if out_rate == TARGET_SAMPLE_RATE {
-                        shared_pb.pull_output_sample_48k()
-                    } else {
-                        while st.frac >= 1.0 {
-                            st.cur_48k = st.next_48k;
-                            st.next_48k = shared_pb.pull_output_sample_48k();
-                            st.frac -= 1.0;
-                        }
-                        let v = st.cur_48k + (st.next_48k - st.cur_48k) * (st.frac as f32);
-                        st.frac += step;
-                        v
-                    };
-                    let bytes = s.to_le_bytes();
+            let Some(n_frames) = data
+                .data()
+                .map(|slice| (slice.len() / stride).min(PLAYBACK_CHUNK_FRAMES))
+            else {
+                return;
+            };
+            if n_frames == 0 {
+                return;
+            }
+            if st.block.len() < n_frames {
+                st.block.resize(n_frames, 0.0);
+            }
+            // Render the whole callback chunk in one mixer pass. Pulling one
+            // sample at a time re-locked the peer map and cloned settings
+            // 48,000 times a second on the realtime thread, which starved the
+            // callback and added another source of crackle.
+            st.resampler
+                .render(&shared_pb, n_frames, &mut st.block[..n_frames]);
+            if let Some(slice) = data.data() {
+                for (f, &sample) in st.block[..n_frames].iter().enumerate() {
+                    let bytes = sample.to_le_bytes();
                     for c in 0..channels {
                         let off = f * stride + c * 4;
                         slice[off..off + 4].copy_from_slice(&bytes);
                     }
                 }
-                max_frames
-            } else {
-                0
-            };
+            }
             let chunk = data.chunk_mut();
             *chunk.offset_mut() = 0;
             *chunk.stride_mut() = stride as _;

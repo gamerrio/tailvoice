@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en" data-theme="Discord">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>TailVoice</title>
+  <link rel="stylesheet" href="styles.css?v=4">
+</head>
+<body>
+  <svg class="svg-defs" aria-hidden="true" width="0" height="0">
+    <defs>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8"/><path d="M8 13h5"/></symbol>
+      <symbol id="i-soundboard" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></symbol>
+      <symbol id="i-sticker" viewBox="0 0 24 24"><path d="M15.5 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z"/><path d="M15 3v6h6"/><path d="M8.5 14.5a4 4 0 0 0 7 0"/><path d="M9 9h.01"/><path d="M15 9h.01"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="M5 12h14"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></symbol>
+      <symbol id="i-mic-off" viewBox="0 0 24 24"><path d="m2 2 20 20"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M15 9.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2"/><path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-.11 1.23"/></symbol>
+      <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
+      <symbol id="i-headphones-off" viewBox="0 0 24 24"><path d="m2 2 20 20"/><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 14.6-7.15"/><path d="M21 14v5a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></symbol>
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></symbol>
+      <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6"/><path d="M14 11v6"/></symbol>
+      <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path class="fill" d="M7 4.5v15a1 1 0 0 0 1.54.84l12-7.5a1 1 0 0 0 0-1.68l-12-7.5A1 1 0 0 0 7 4.5Z"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24"><path class="fill" d="M5 5h14v14H5Z"/></symbol>
+      <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8Z"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
+      <symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    </defs>
+  </svg>
+
+  <div id="app">
+    <aside class="rail" aria-label="Squads">
+      <div class="brand" title="TailVoice">
+        <svg class="icon"><use href="#i-headphones"></use></svg>
+      </div>
+      <div id="group-badges" class="group-badges"></div>
+      <button class="rail-btn" data-action="toggle_add_group" title="New squad" aria-label="New squad">
+        <svg class="icon"><use href="#i-plus"></use></svg>
+      </button>
+      <div class="rail-spacer"></div>
+      <button id="rail-quick" class="rail-btn" data-action="toggle_quick" title="Quick bar (F8)" aria-label="Quick bar">
+        <svg class="icon"><use href="#i-bolt"></use></svg>
+      </button>
+      <button class="rail-btn" data-action="tab" data-tab="settings" title="Settings" aria-label="Settings">
+        <svg class="icon"><use href="#i-settings"></use></svg>
+      </button>
+    </aside>
+
+    <aside class="sidebar">
+      <div class="squad-head">
+        <div class="avatar squad-avatar" id="squad-avatar">MS</div>
+        <div class="squad-meta">
+          <div class="squad-name" id="squad-name">Main Squad</div>
+          <div class="squad-sub muted" id="squad-sub">0 members</div>
+        </div>
+        <button class="icon-btn xs" id="btn-remove-group" data-action="remove_group" title="Remove squad" aria-label="Remove squad">
+          <svg class="icon"><use href="#i-trash"></use></svg>
+        </button>
+      </div>
+
+      <div id="add-group-form" class="inline-form hidden">
+        <input id="new-group-name" class="text-input sm" type="text" placeholder="New squad name" maxlength="48">
+        <div class="row gap6">
+          <button class="primary sm" data-action="add_group">Create</button>
+          <button class="ghost sm" data-action="toggle_add_group">Cancel</button>
+        </div>
+      </div>
+
+      <div class="section-label">Channels</div>
+      <nav class="channels" aria-label="Channels">
+        <button class="channel" data-action="tab" data-tab="chat">
+          <svg class="icon"><use href="#i-chat"></use></svg><span>Chat</span>
+          <span class="badge hidden" id="unread-badge">0</span>
+        </button>
+        <button class="channel" data-action="tab" data-tab="soundboard">
+          <svg class="icon"><use href="#i-soundboard"></use></svg><span>Soundboard</span>
+        </button>
+        <button class="channel" data-action="tab" data-tab="stickers">
+          <svg class="icon"><use href="#i-sticker"></use></svg><span>Stickers</span>
+        </button>
+      </nav>
+
+      <div class="section-label">Voice</div>
+      <div id="roster" class="roster" aria-live="polite"></div>
+      <button class="add-person" data-action="open_add_member" title="Add someone to this squad">
+        <svg class="icon"><use href="#i-plus"></use></svg><span>Add person</span>
+      </button>
+      <div class="sidebar-spacer"></div>
+
+      <div class="self-panel">
+        <div class="self-row">
+          <div class="avatar" id="self-avatar">P</div>
+          <div class="self-meta">
+            <div class="self-name" id="self-name">Player</div>
+            <div class="self-status muted" id="self-status">Voice active</div>
+          </div>
+        </div>
+        <div class="mic-meter" id="mic-meter"><div class="mic-fill" id="mic-fill"></div></div>
+        <div class="voice-buttons">
+          <button id="btn-mute" class="ghost voice-btn" data-action="toggle_mute" title="Mute microphone">
+            <svg class="icon"><use href="#i-mic"></use></svg><span>Mute</span>
+          </button>
+          <button id="btn-deafen" class="ghost voice-btn" data-action="toggle_deafen" title="Deafen">
+            <svg class="icon"><use href="#i-headphones"></use></svg><span>Deafen</span>
+          </button>
+          <button class="ghost icon-btn voice-gear" data-action="tab" data-tab="settings" title="Voice settings" aria-label="Voice settings">
+            <svg class="icon"><use href="#i-settings"></use></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="header">
+        <div class="header-title">
+          <span class="header-icon" id="header-icon"></span>
+          <div class="header-text">
+            <h1 id="header-channel">chat</h1>
+            <p class="muted" id="header-sub">Peer-to-peer chat · media of any size · stored locally</p>
+          </div>
+        </div>
+        <div class="header-actions" id="header-actions"></div>
+      </header>
+
+      <div id="quickbar" class="quickbar hidden">
+        <div class="quick-row">
+          <svg class="icon"><use href="#i-search"></use></svg>
+          <input id="quick-input" class="text-input" type="text" placeholder="Quick play: type a sound or sticker name…" autocomplete="off">
+          <button class="primary" data-action="send_quick">Play / Send</button>
+          <button class="ghost" data-action="toggle_quick">Close</button>
+        </div>
+        <div id="quick-chips" class="quick-chips"></div>
+      </div>
+
+      <div id="toast" class="toast hidden" role="status"></div>
+
+      <section id="view-chat" class="view">
+        <div id="chat-scroll" class="chat-scroll">
+          <div id="chat-list" class="chat-list"></div>
+        </div>
+        <div class="composer-wrap">
+          <div id="sticker-drawer" class="sticker-drawer hidden">
+            <div class="drawer-head">
+              <span>Send a sticker</span>
+              <button class="icon-btn xs" data-action="toggle_sticker_drawer" aria-label="Close stickers">
+                <svg class="icon"><use href="#i-close"></use></svg>
+              </button>
+            </div>
+            <div id="sticker-drawer-grid" class="sticker-drawer-grid"></div>
+          </div>
+          <div class="composer">
+            <button class="icon-btn lg" data-action="pick_media" title="Share files" aria-label="Share files">
+              <svg class="icon"><use href="#i-plus"></use></svg>
+            </button>
+            <button id="sticker-toggle" class="icon-btn lg" data-action="toggle_sticker_drawer" title="Stickers" aria-label="Stickers">
+              <svg class="icon"><use href="#i-sticker"></use></svg>
+            </button>
+            <input id="chat-input" class="text-input composer-input" type="text" placeholder="Message #chat" autocomplete="off" maxlength="4000">
+            <button class="primary send-btn" data-action="send_chat">
+              <svg class="icon"><use href="#i-send"></use></svg><span>Send</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-soundboard" class="view hidden">
+        <div class="view-inner">
+          <div class="view-toolbar">
+            <div class="search">
+              <svg class="icon"><use href="#i-search"></use></svg>
+              <input id="sound-search" class="text-input" type="text" placeholder="Search sounds" autocomplete="off">
+            </div>
+            <div class="row gap8">
+              <button class="ghost" data-action="pick_sound">
+                <svg class="icon"><use href="#i-plus"></use></svg><span>Add sounds</span>
+              </button>
+              <button class="danger-ghost" data-action="stop_sounds">
+                <svg class="icon"><use href="#i-stop"></use></svg><span>Stop all</span>
+              </button>
+            </div>
+          </div>
+          <div id="sound-grid" class="card-grid"></div>
+        </div>
+      </section>
+
+      <section id="view-stickers" class="view hidden">
+        <div class="view-inner">
+          <div class="view-toolbar">
+            <div class="search">
+              <svg class="icon"><use href="#i-search"></use></svg>
+              <input id="sticker-search" class="text-input" type="text" placeholder="Search stickers" autocomplete="off">
+            </div>
+            <button class="ghost" data-action="pick_sticker">
+              <svg class="icon"><use href="#i-plus"></use></svg><span>Add stickers</span>
+            </button>
+          </div>
+          <div id="sticker-grid" class="sticker-grid"></div>
+        </div>
+      </section>
+
+      <section id="view-settings" class="view hidden">
+        <div id="settings-scroll" class="settings-scroll">
+          <div id="settings-content"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <div class="drop-card">
+      <svg class="icon"><use href="#i-file"></use></svg>
+      <strong>Drop files to share</strong>
+      <span class="muted">Chat shares media · Soundboard imports audio · Stickers imports images</span>
+    </div>
+  </div>
+
+  <div id="modal-root"></div>
+  <script src="app.js?v=4"></script>
+</body>
+</html>

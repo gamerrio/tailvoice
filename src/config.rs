@@ -7,11 +7,64 @@ pub const DEFAULT_PORT: u16 = 47777;
 pub const DEFAULT_IPC_PORT: u16 = 47778;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeChoice {
+    Discord,
+    Midnight,
+    CatppuccinMocha,
+    TokyoNight,
+    Nord,
+    Dracula,
+    GruvboxDark,
+    Oxocarbon,
+    Light,
+}
+
+impl std::fmt::Display for ThemeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+impl ThemeChoice {
+    pub const ALL: [ThemeChoice; 9] = [
+        ThemeChoice::Discord,
+        ThemeChoice::Midnight,
+        ThemeChoice::CatppuccinMocha,
+        ThemeChoice::TokyoNight,
+        ThemeChoice::Nord,
+        ThemeChoice::Dracula,
+        ThemeChoice::GruvboxDark,
+        ThemeChoice::Oxocarbon,
+        ThemeChoice::Light,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeChoice::Discord => "Discord",
+            ThemeChoice::Midnight => "Midnight",
+            ThemeChoice::CatppuccinMocha => "Catppuccin",
+            ThemeChoice::TokyoNight => "Tokyo Night",
+            ThemeChoice::Nord => "Nord",
+            ThemeChoice::Dracula => "Dracula",
+            ThemeChoice::GruvboxDark => "Gruvbox",
+            ThemeChoice::Oxocarbon => "Oxocarbon",
+            ThemeChoice::Light => "Light",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlayCorner {
     TopRight,
     TopLeft,
     BottomRight,
     BottomLeft,
+}
+
+impl std::fmt::Display for OverlayCorner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
 }
 
 impl OverlayCorner {
@@ -127,6 +180,9 @@ pub struct AppConfig {
     pub overlay_margin: i32,
     pub show_own_stickers_in_overlay: bool,
     pub hotkeys: Vec<HotkeyBinding>,
+    pub theme: ThemeChoice,
+    pub auto_sync_stickers: bool,
+    pub auto_sync_sounds: bool,
 }
 
 impl Default for AppConfig {
@@ -171,6 +227,9 @@ impl Default for AppConfig {
                     action: HotkeyAction::StopSounds,
                 },
             ],
+            theme: ThemeChoice::Discord,
+            auto_sync_stickers: true,
+            auto_sync_sounds: true,
         }
     }
 }
@@ -181,6 +240,8 @@ pub struct AppPaths {
     pub sounds_dir: PathBuf,
     pub stickers_dir: PathBuf,
     pub cache_dir: PathBuf,
+    pub media_dir: PathBuf,
+    pub chat_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -193,11 +254,15 @@ impl AppPaths {
                 sounds_dir: data_dir.join("sounds"),
                 stickers_dir: data_dir.join("stickers"),
                 cache_dir: data_dir.join("cache"),
+                media_dir: data_dir.join("media"),
+                chat_dir: data_dir.join("chat"),
             };
             let _ = fs::create_dir_all(&cfg_dir);
             let _ = fs::create_dir_all(&paths.sounds_dir);
             let _ = fs::create_dir_all(&paths.stickers_dir);
             let _ = fs::create_dir_all(&paths.cache_dir);
+            let _ = fs::create_dir_all(&paths.media_dir);
+            let _ = fs::create_dir_all(&paths.chat_dir);
             paths
         } else {
             let base = PathBuf::from(".tailvoice");
@@ -206,10 +271,14 @@ impl AppPaths {
                 sounds_dir: base.join("sounds"),
                 stickers_dir: base.join("stickers"),
                 cache_dir: base.join("cache"),
+                media_dir: base.join("media"),
+                chat_dir: base.join("chat"),
             };
             let _ = fs::create_dir_all(&paths.sounds_dir);
             let _ = fs::create_dir_all(&paths.stickers_dir);
             let _ = fs::create_dir_all(&paths.cache_dir);
+            let _ = fs::create_dir_all(&paths.media_dir);
+            let _ = fs::create_dir_all(&paths.chat_dir);
             paths
         }
     }
@@ -230,6 +299,18 @@ impl AppPaths {
                 if cfg.selected_group >= cfg.groups.len() {
                     cfg.selected_group = 0;
                 }
+                let normalize_device = |slot: &mut Option<String>| {
+                    if let Some(value) = slot.as_deref() {
+                        if value.trim().is_empty()
+                            || value.eq_ignore_ascii_case("default")
+                            || value.eq_ignore_ascii_case("system default")
+                        {
+                            *slot = None;
+                        }
+                    }
+                };
+                normalize_device(&mut cfg.input_device);
+                normalize_device(&mut cfg.output_device);
                 cfg
             }
             Err(_) => {
@@ -244,8 +325,7 @@ impl AppPaths {
         if let Some(parent) = self.config_file.parent() {
             fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(cfg)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let json = serde_json::to_string_pretty(cfg).map_err(std::io::Error::other)?;
         fs::write(&self.config_file, json)
     }
 }
@@ -270,6 +350,8 @@ mod tests {
             sounds_dir: dir.clone(),
             stickers_dir: dir.clone(),
             cache_dir: dir.clone(),
+            media_dir: dir.clone(),
+            chat_dir: dir.clone(),
         };
         let loaded = paths.load_config();
         assert_eq!(loaded.groups.len(), 1);

@@ -10,9 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_VOICE_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 8; // 160 ms
-const MAX_SOUNDBOARD_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 12; // 240 ms
-const MAX_LOCAL_SB_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 10;
+const MAX_VOICE_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 12; // 240 ms jitter buffer
+const MAX_SOUNDBOARD_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 16; // 320 ms
 
 #[derive(Clone, Debug)]
 pub struct OutboundAudio {
@@ -52,6 +51,11 @@ pub struct PeerAudioBuffer {
     pub soundboard_muted: bool,
     pub last_voice_at: Option<Instant>,
     pub last_sound_at: Option<Instant>,
+    /// A remote stream only starts once a little audio has queued up. Without
+    /// this pre-roll the queue sits right at empty and any scheduling or
+    /// network jitter drops a gap into the output.
+    voice_started: bool,
+    sound_started: bool,
 }
 
 impl Default for PeerAudioBuffer {
@@ -64,13 +68,23 @@ impl Default for PeerAudioBuffer {
             soundboard_muted: false,
             last_voice_at: None,
             last_sound_at: None,
+            voice_started: false,
+            sound_started: false,
         }
     }
 }
 
 struct ActiveSoundClip {
     pcm: Arc<Vec<f32>>,
-    cursor: usize,
+    /// Position used by the network pacer when encoding frames for peers.
+    net_cursor: usize,
+    /// Position used by the local monitor mixer. It runs on the audio device
+    /// clock instead of the pacer's wall clock, so the sound you hear locally
+    /// can never drift into a periodic underrun.
+    monitor_cursor: usize,
+    /// Set once the pacer has sent the whole clip. Kept so the local monitor
+    /// can still finish rendering from its own (slightly behind) cursor.
+    net_done_at: Option<Instant>,
 }
 
 pub struct AudioShared {
@@ -82,7 +96,6 @@ pub struct AudioShared {
     pub settings: Mutex<AudioSettings>,
     pub peers: Mutex<HashMap<SocketAddr, PeerAudioBuffer>>,
     active_clips: Mutex<Vec<ActiveSoundClip>>,
-    local_sb_queue: Mutex<VecDeque<f32>>,
 }
 
 impl AudioShared {
@@ -96,7 +109,6 @@ impl AudioShared {
             settings: Mutex::new(settings),
             peers: Mutex::new(HashMap::new()),
             active_clips: Mutex::new(Vec::new()),
-            local_sb_queue: Mutex::new(VecDeque::with_capacity(MAX_LOCAL_SB_QUEUE_SAMPLES)),
         })
     }
 
@@ -105,17 +117,19 @@ impl AudioShared {
     }
 
     pub fn play_sound_clip(&self, pcm: Arc<Vec<f32>>) {
-        self.active_clips
-            .lock()
-            .unwrap()
-            .push(ActiveSoundClip { pcm, cursor: 0 });
+        self.active_clips.lock().unwrap().push(ActiveSoundClip {
+            pcm,
+            net_cursor: 0,
+            monitor_cursor: 0,
+            net_done_at: None,
+        });
     }
 
     pub fn stop_all_sounds(&self) {
         self.active_clips.lock().unwrap().clear();
-        self.local_sb_queue.lock().unwrap().clear();
     }
 
+    #[allow(dead_code)]
     pub fn active_sound_count(&self) -> usize {
         self.active_clips.lock().unwrap().len()
     }
@@ -134,24 +148,46 @@ impl AudioShared {
                 if entry.muted {
                     return;
                 }
-                for s in samples {
-                    if entry.voice_queue.len() >= MAX_VOICE_QUEUE_SAMPLES {
-                        entry.voice_queue.pop_front();
-                    }
-                    entry.voice_queue.push_back(s);
+                // A new utterance gets a fresh pre-roll; continuous speech
+                // keeps the existing buffer primed.
+                if entry
+                    .last_voice_at
+                    .map(|t| t.elapsed() > Duration::from_millis(150))
+                    .unwrap_or(true)
+                {
+                    entry.voice_started = false;
                 }
+                // Drop a whole frame when the jitter buffer is full instead of
+                // sliding it one sample at a time. The old per-sample slide
+                // created a small discontinuity on every 20 ms packet under
+                // load, which is exactly the crackle users heard.
+                if entry.voice_queue.len() + samples.len() > MAX_VOICE_QUEUE_SAMPLES {
+                    let drop = (entry.voice_queue.len() + samples.len())
+                        .saturating_sub(MAX_VOICE_QUEUE_SAMPLES)
+                        .min(entry.voice_queue.len());
+                    entry.voice_queue.drain(..drop);
+                }
+                entry.voice_queue.extend(samples);
                 entry.last_voice_at = Some(Instant::now());
             }
             AudioKind::Soundboard => {
                 if entry.soundboard_muted {
                     return;
                 }
-                for s in samples {
-                    if entry.sound_queue.len() >= MAX_SOUNDBOARD_QUEUE_SAMPLES {
-                        entry.sound_queue.pop_front();
-                    }
-                    entry.sound_queue.push_back(s);
+                if entry
+                    .last_sound_at
+                    .map(|t| t.elapsed() > Duration::from_millis(150))
+                    .unwrap_or(true)
+                {
+                    entry.sound_started = false;
                 }
+                if entry.sound_queue.len() + samples.len() > MAX_SOUNDBOARD_QUEUE_SAMPLES {
+                    let drop = (entry.sound_queue.len() + samples.len())
+                        .saturating_sub(MAX_SOUNDBOARD_QUEUE_SAMPLES)
+                        .min(entry.sound_queue.len());
+                    entry.sound_queue.drain(..drop);
+                }
+                entry.sound_queue.extend(samples);
                 entry.last_sound_at = Some(Instant::now());
             }
         }
@@ -163,6 +199,7 @@ impl AudioShared {
         entry.muted = muted;
         if muted {
             entry.voice_queue.clear();
+            entry.voice_started = false;
         }
     }
 
@@ -172,9 +209,11 @@ impl AudioShared {
         entry.soundboard_muted = muted;
         if muted {
             entry.sound_queue.clear();
+            entry.sound_started = false;
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_peer_volume(&self, addr: SocketAddr, vol: f32) {
         let mut peers = self.peers.lock().unwrap();
         peers.entry(addr).or_default().voice_volume = vol.clamp(0.0, 2.0);
@@ -189,6 +228,7 @@ impl AudioShared {
             .unwrap_or(false)
     }
 
+    #[allow(dead_code)]
     pub fn is_peer_soundboarding(&self, addr: &SocketAddr) -> bool {
         let peers = self.peers.lock().unwrap();
         peers
@@ -243,35 +283,121 @@ impl AudioShared {
         }
     }
 
-    pub fn pull_output_sample_48k(&self) -> f32 {
+    /// Fill a block of 48 kHz output samples while taking the mixer locks only
+    /// once per block. The old per-sample locking/cloning caused audible
+    /// stutter whenever the UI or network thread touched the same mutexes.
+    pub fn fill_output_48k(&self, out: &mut [f32]) {
         let settings = self.settings.lock().unwrap().clone();
-        let deafened = self.deafened.load(Ordering::Relaxed);
-        let mut mix = 0.0_f32;
 
-        if !deafened {
-            {
-                let mut sb = self.local_sb_queue.lock().unwrap();
-                if let Some(s) = sb.pop_front() {
+        let mut clips = self.active_clips.lock().unwrap();
+        if self.deafened.load(Ordering::Relaxed) {
+            // Keep local monitoring aligned with the network pacer so that
+            // undeafening never replays audio that has already gone out.
+            for clip in clips.iter_mut() {
+                clip.monitor_cursor = clip.net_cursor;
+            }
+            out.fill(0.0);
+            return;
+        }
+
+        let mut peers = self.peers.lock().unwrap();
+        for sample in out.iter_mut() {
+            let mut mix = 0.0_f32;
+            // The local soundboard is rendered straight from the decoded PCM on
+            // the audio device clock. It used to be fed through a 20 ms queue
+            // driven by `thread::sleep`, and the tiny clock mismatch between
+            // that timer and the sound card made the queue starve (and refill)
+            // roughly once a second.
+            for clip in clips.iter_mut() {
+                if let Some(&s) = clip.pcm.get(clip.monitor_cursor) {
                     mix += s * settings.local_soundboard_volume;
+                    clip.monitor_cursor += 1;
                 }
             }
-            {
-                let mut peers = self.peers.lock().unwrap();
-                for peer in peers.values_mut() {
-                    if !peer.muted {
+            for peer in peers.values_mut() {
+                if !peer.muted {
+                    if peer.voice_started || peer.voice_queue.len() >= FRAME_SAMPLES * 2 {
+                        peer.voice_started = true;
                         if let Some(v) = peer.voice_queue.pop_front() {
                             mix += v * peer.voice_volume * settings.master_voice_volume;
                         }
                     }
-                    if !peer.soundboard_muted {
+                }
+                if !peer.soundboard_muted {
+                    if peer.sound_started || peer.sound_queue.len() >= FRAME_SAMPLES * 2 {
+                        peer.sound_started = true;
                         if let Some(s) = peer.sound_queue.pop_front() {
                             mix += s * settings.remote_soundboard_volume;
                         }
                     }
                 }
             }
+            *sample = mix.tanh();
         }
-        mix.tanh()
+        clips.retain(|clip| {
+            clip.monitor_cursor < clip.pcm.len() || clip.net_cursor < clip.pcm.len()
+        });
+    }
+}
+
+/// Block-based 48 kHz -> device-rate resampler shared by the cpal and PipeWire
+/// output backends. It pulls mixer output in 512-sample blocks, never one
+/// sample at a time, so the realtime callback does not fight producers for the
+/// mixer locks on every single frame.
+pub struct OutputResampler {
+    /// Source samples consumed per output sample (48 kHz / device rate).
+    step: f64,
+    frac: f64,
+    current: f32,
+    next: f32,
+    primed: bool,
+    buffer: Vec<f32>,
+    pos: usize,
+}
+
+impl OutputResampler {
+    pub fn new(step: f64) -> Self {
+        Self {
+            step,
+            frac: 0.0,
+            current: 0.0,
+            next: 0.0,
+            primed: false,
+            buffer: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    fn next_source(&mut self, shared: &AudioShared) -> f32 {
+        if self.pos >= self.buffer.len() {
+            self.buffer.resize(512, 0.0);
+            shared.fill_output_48k(&mut self.buffer);
+            self.pos = 0;
+        }
+        let sample = self.buffer[self.pos];
+        self.pos += 1;
+        sample
+    }
+
+    pub fn render(&mut self, shared: &AudioShared, frames: usize, out: &mut [f32]) {
+        if self.step == 1.0 {
+            shared.fill_output_48k(&mut out[..frames]);
+            return;
+        }
+        if !self.primed {
+            self.current = self.next_source(shared);
+            self.next = self.next_source(shared);
+            self.primed = true;
+        }
+        for sample in out[..frames].iter_mut() {
+            *sample = self.current + (self.next - self.current) * self.frac as f32;
+            self.frac += self.step;
+            while self.frac >= 1.0 {
+                self.frac -= 1.0;
+                self.current = self.next;
+                self.next = self.next_source(shared);
+            }
+        }
     }
 }
 
@@ -448,25 +574,39 @@ fn spawn_soundboard_pacer(shared: Arc<AudioShared>, net_tx: Sender<OutboundAudio
                 let mut any_active = false;
                 {
                     let mut clips = shared.active_clips.lock().unwrap();
+                    let deafened = shared.deafened.load(Ordering::Relaxed);
                     let mut i = 0;
                     while i < clips.len() {
                         let clip = &mut clips[i];
-                        let avail = clip.pcm.len().saturating_sub(clip.cursor);
+                        let avail = clip.pcm.len().saturating_sub(clip.net_cursor);
                         if avail == 0 {
-                            clips.swap_remove(i);
+                            // The network copy is done. Keep the clip around
+                            // until the audio-clock monitor has rendered it too
+                            // (short clips must not disappear before they are
+                            // heard); fall back to a timeout when no output
+                            // stream is draining the monitor cursor.
+                            let monitor_done = clip.monitor_cursor >= clip.pcm.len();
+                            let stalled = clip
+                                .net_done_at
+                                .map(|t| t.elapsed() > Duration::from_secs(2))
+                                .unwrap_or(true);
+                            if monitor_done || stalled || deafened {
+                                clips.swap_remove(i);
+                            } else {
+                                i += 1;
+                            }
                             continue;
                         }
                         any_active = true;
                         let n = avail.min(FRAME_SAMPLES);
                         for j in 0..n {
-                            mixed[j] += clip.pcm[clip.cursor + j];
+                            mixed[j] += clip.pcm[clip.net_cursor + j];
                         }
-                        clip.cursor += n;
-                        if clip.cursor >= clip.pcm.len() {
-                            clips.swap_remove(i);
-                        } else {
-                            i += 1;
+                        clip.net_cursor += n;
+                        if clip.net_cursor >= clip.pcm.len() {
+                            clip.net_done_at = Some(Instant::now());
                         }
+                        i += 1;
                     }
                 }
 
@@ -476,17 +616,6 @@ fn spawn_soundboard_pacer(shared: Arc<AudioShared>, net_tx: Sender<OutboundAudio
 
                 for s in &mut mixed {
                     *s = (*s).tanh();
-                }
-
-                // Queue for local monitoring
-                if !shared.deafened.load(Ordering::Relaxed) {
-                    let mut q = shared.local_sb_queue.lock().unwrap();
-                    for &s in &mixed {
-                        if q.len() >= MAX_LOCAL_SB_QUEUE_SAMPLES {
-                            q.pop_front();
-                        }
-                        q.push_back(s);
-                    }
                 }
 
                 // Encode and stream to peers
@@ -567,9 +696,7 @@ fn start_input_stream(
             move |data: &[i16], _| {
                 let mono: Vec<f32> = data
                     .chunks_exact(channels)
-                    .map(|ch| {
-                        ch.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / channels as f32
-                    })
+                    .map(|ch| ch.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / channels as f32)
                     .collect();
                 process_mono(&mono);
             },
@@ -603,7 +730,10 @@ fn start_input_stream(
     Ok(stream)
 }
 
-fn start_output_stream(shared: Arc<AudioShared>, device_name: Option<&str>) -> Result<Stream, String> {
+fn start_output_stream(
+    shared: Arc<AudioShared>,
+    device_name: Option<&str>,
+) -> Result<Stream, String> {
     let device = find_output_device(device_name)?;
     let supported = device
         .default_output_config()
@@ -614,65 +744,72 @@ fn start_output_stream(shared: Arc<AudioShared>, device_name: Option<&str>) -> R
     let out_rate = config.sample_rate.0.max(8000);
 
     let step = (TARGET_SAMPLE_RATE as f64) / (out_rate as f64);
-    let mut frac: f64 = 0.0;
-    let mut cur_48k: f32 = 0.0;
-    let mut next_48k: f32 = 0.0;
+    let mut resampler = OutputResampler::new(step);
 
-    let mut next_out_sample = move || -> f32 {
-        if out_rate == TARGET_SAMPLE_RATE {
-            return shared.pull_output_sample_48k();
-        }
-        while frac >= 1.0 {
-            cur_48k = next_48k;
-            next_48k = shared.pull_output_sample_48k();
-            frac -= 1.0;
-        }
-        let s = cur_48k + (next_48k - cur_48k) * (frac as f32);
-        frac += step;
-        s
+    // Render a whole output callback in one lock-light pass. The previous
+    // sample-at-a-time closure cloned settings and re-locked the peer map for
+    // every sample, which produced seams and stutter under load.
+    let render_mono = move |frames: usize| -> Vec<f32> {
+        let mut block = vec![0.0_f32; frames];
+        resampler.render(&shared, frames, &mut block);
+        block
     };
 
     let err_fn = |err| eprintln!("Audio output stream error: {err}");
     let stream = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
-            &config,
-            move |data: &mut [f32], _| {
-                for frame in data.chunks_exact_mut(channels) {
-                    let s = next_out_sample();
-                    for ch in frame {
-                        *ch = s;
+        SampleFormat::F32 => {
+            let mut render_mono = render_mono;
+            device.build_output_stream(
+                &config,
+                move |data: &mut [f32], _| {
+                    let frames = data.len() / channels;
+                    let block = render_mono(frames);
+                    for (frame, s) in data.chunks_exact_mut(channels).zip(block) {
+                        for ch in frame {
+                            *ch = s;
+                        }
                     }
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_output_stream(
-            &config,
-            move |data: &mut [i16], _| {
-                for frame in data.chunks_exact_mut(channels) {
-                    let s = (next_out_sample().clamp(-1.0, 1.0) * 32767.0) as i16;
-                    for ch in frame {
-                        *ch = s;
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let mut render_mono = render_mono;
+            device.build_output_stream(
+                &config,
+                move |data: &mut [i16], _| {
+                    let frames = data.len() / channels;
+                    let block = render_mono(frames);
+                    for (frame, s) in data.chunks_exact_mut(channels).zip(block) {
+                        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                        for ch in frame {
+                            *ch = v;
+                        }
                     }
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_output_stream(
-            &config,
-            move |data: &mut [u16], _| {
-                for frame in data.chunks_exact_mut(channels) {
-                    let s = ((next_out_sample().clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16;
-                    for ch in frame {
-                        *ch = s;
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let mut render_mono = render_mono;
+            device.build_output_stream(
+                &config,
+                move |data: &mut [u16], _| {
+                    let frames = data.len() / channels;
+                    let block = render_mono(frames);
+                    for (frame, s) in data.chunks_exact_mut(channels).zip(block) {
+                        let v = ((s.clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16;
+                        for ch in frame {
+                            *ch = v;
+                        }
                     }
-                }
-            },
-            err_fn,
-            None,
-        ),
+                },
+                err_fn,
+                None,
+            )
+        }
         other => return Err(format!("Unsupported output sample format: {other:?}")),
     }
     .map_err(|e| format!("Build output stream failed: {e}"))?;
@@ -681,4 +818,56 @@ fn start_output_stream(shared: Arc<AudioShared>, device_name: Option<&str>) -> R
         .play()
         .map_err(|e| format!("Start output stream failed: {e}"))?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_settings() -> AudioSettings {
+        AudioSettings {
+            local_soundboard_volume: 1.0,
+            ..AudioSettings::default()
+        }
+    }
+
+    #[test]
+    fn local_soundboard_is_contiguous_across_irregular_blocks() {
+        let shared = AudioShared::new(test_settings());
+        let total = FRAME_SAMPLES * 3;
+        shared.play_sound_clip(Arc::new(vec![0.5; total]));
+
+        let mut out = vec![0.0_f32; total];
+        let mut filled = 0;
+        for &want in &[137usize, 500, 999, total] {
+            let n = want.min(total - filled);
+            shared.fill_output_48k(&mut out[filled..filled + n]);
+            filled += n;
+        }
+        assert_eq!(filled, total);
+        let expected = 0.5_f32.tanh();
+        assert!(
+            out.iter().all(|s| (*s - expected).abs() < 1e-6),
+            "local monitoring had gaps or discontinuities"
+        );
+    }
+
+    #[test]
+    fn remote_voice_waits_for_a_preroll_frame() {
+        let shared = AudioShared::new(AudioSettings::default());
+        let addr: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let frame = ImaAdpcmState::default().encode_frame(&[0.5; FRAME_SAMPLES]);
+
+        shared.push_remote_audio(addr, AudioKind::Voice, &frame);
+        let mut out = vec![0.0_f32; FRAME_SAMPLES];
+        shared.fill_output_48k(&mut out);
+        assert!(
+            out.iter().all(|s| s.abs() < 1e-9),
+            "voice started before the jitter buffer had a cushion"
+        );
+
+        shared.push_remote_audio(addr, AudioKind::Voice, &frame);
+        shared.fill_output_48k(&mut out);
+        assert!(out.iter().any(|s| s.abs() > 0.01), "voice never started");
+    }
 }

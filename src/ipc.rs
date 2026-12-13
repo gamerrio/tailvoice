@@ -30,9 +30,8 @@ pub struct HotkeyRuntimeStatus {
 
 pub fn send_ipc_command(ipc_port: u16, command_line: &str) -> Result<String, String> {
     let addr = format!("127.0.0.1:{ipc_port}");
-    let mut stream = TcpStream::connect(&addr).map_err(|e| {
-        format!("Could not connect to running tailvoice instance on {addr}: {e}")
-    })?;
+    let mut stream = TcpStream::connect(&addr)
+        .map_err(|e| format!("Could not connect to running tailvoice instance on {addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     writeln!(stream, "{command_line}").map_err(|e| format!("IPC write failed: {e}"))?;
     let mut reader = BufReader::new(stream);
@@ -304,7 +303,11 @@ mod linux_evdev {
                     Ok(mut dev) => {
                         let has_keys = dev
                             .supported_keys()
-                            .map(|k| k.contains(Key::KEY_ENTER) || k.contains(Key::KEY_F8) || k.contains(Key::BTN_EXTRA))
+                            .map(|k| {
+                                k.contains(Key::KEY_ENTER)
+                                    || k.contains(Key::KEY_F8)
+                                    || k.contains(Key::BTN_EXTRA)
+                            })
                             .unwrap_or(false);
                         if !has_keys {
                             continue;
@@ -368,7 +371,9 @@ mod linux_evdev {
                                         if pressed {
                                             let list = bindings_c.lock().unwrap().clone();
                                             for b in list {
-                                                if matches_evdev_combo(&b.combo, key, ctrl_held, alt_held, shift_held) {
+                                                if matches_evdev_combo(
+                                                    &b.combo, key, ctrl_held, alt_held, shift_held,
+                                                ) {
                                                     let _ = tx_c.send(action_to_cmd(&b.action));
                                                 }
                                             }
