@@ -33,6 +33,7 @@
       <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
       <symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></symbol>
       <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="i-emoji" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.2 14.2c.8 1.4 2.2 2.2 3.8 2.2s3-.8 3.8-2.2"/><path d="M9 10h.01"/><path d="M15 10h.01"/></symbol>
     </defs>
   </svg>
 
@@ -82,6 +83,9 @@
         </button>
         <button class="channel" data-action="tab" data-tab="soundboard">
           <svg class="icon"><use href="#i-soundboard"></use></svg><span>Soundboard</span>
+        </button>
+        <button class="channel" data-action="tab" data-tab="music">
+          <svg class="icon"><use href="#i-headphones"></use></svg><span>Music</span>
         </button>
         <button class="channel" data-action="tab" data-tab="stickers">
           <svg class="icon"><use href="#i-sticker"></use></svg><span>Stickers</span>
@@ -156,12 +160,16 @@
             </div>
             <div id="sticker-drawer-grid" class="sticker-drawer-grid"></div>
           </div>
+          <div id="emoji-popover" class="emoji-popover hidden" role="menu" aria-label="Emoji picker"></div>
           <div class="composer">
-            <button class="icon-btn lg" data-action="pick_media" title="Share files" aria-label="Share files">
+            <button class="icon-btn lg" data-action="pick_host_file" title="Host file — send any file to connected peers; they can save a copy" aria-label="Host file">
               <svg class="icon"><use href="#i-plus"></use></svg>
             </button>
             <button id="sticker-toggle" class="icon-btn lg" data-action="toggle_sticker_drawer" title="Stickers" aria-label="Stickers">
               <svg class="icon"><use href="#i-sticker"></use></svg>
+            </button>
+            <button id="emoji-toggle" class="icon-btn lg" data-action="toggle_emoji_picker" title="Emoji (Twemoji)" aria-label="Emoji">
+              <svg class="icon"><use href="#i-emoji"></use></svg>
             </button>
             <input id="chat-input" class="text-input composer-input" type="text" placeholder="Message #chat" autocomplete="off" maxlength="4000">
             <button class="primary send-btn" data-action="send_chat">
@@ -188,6 +196,43 @@
             </div>
           </div>
           <div id="sound-grid" class="card-grid"></div>
+        </div>
+      </section>
+
+      <section id="view-music" class="view hidden">
+        <div class="view-inner">
+          <div class="card" style="margin-bottom:14px">
+            <div class="card-head"><h2>Now playing</h2></div>
+            <div id="music-now" class="card-body"></div>
+            <div class="field" style="margin-top:10px">
+              <div class="field-row">
+                <span class="field-label">Music volume</span>
+                <span class="range-val" data-val-for="music_volume:music">85%</span>
+              </div>
+              <input type="range" data-setting="music_volume" min="0" max="2" step="0.05" value="0.85" data-val-for="music_volume:music" style="width:100%">
+              <span class="hint">Hear the change live — applies to you and to peers. Tracks auto-advance through the queue below.</span>
+            </div>
+            <div class="row gap8" style="margin-top:10px">
+              <button class="ghost sm" data-action="music_next">Skip</button>
+              <button class="danger-ghost" data-action="music_stop">Stop music</button>
+              <button class="ghost sm" data-action="music_queue_clear">Clear queue</button>
+            </div>
+          </div>
+          <div class="card" style="margin-bottom:14px">
+            <div class="card-head"><h2>Up next</h2></div>
+            <div id="music-queue" class="card-body"></div>
+          </div>
+          <div class="view-toolbar">
+            <div class="search">
+              <svg class="icon"><use href="#i-search"></use></svg>
+              <input id="music-search" class="text-input" type="text" placeholder="Search music" autocomplete="off">
+            </div>
+            <button class="ghost" data-action="pick_music">
+              <svg class="icon"><use href="#i-plus"></use></svg><span>Add music files</span>
+            </button>
+          </div>
+          <div id="music-grid" class="card-grid"></div>
+          <p class="hint" style="margin-top:10px">Play starts a track now (or queues it behind the current one). “+ Queue” adds it to Up next. Songs also broadcast live to connected peers via the soundboard stream.</p>
         </div>
       </section>
 

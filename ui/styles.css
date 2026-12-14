@@ -368,6 +368,9 @@ select.text-input {
 .msg-text { font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; white-space: pre-wrap; user-select: text; }
 .msg-text a { color: var(--primary); text-decoration: none; }
 .msg-text a:hover { text-decoration: underline; }
+img.emoji { width: 1.25em; height: 1.25em; vertical-align: -0.25em; margin: 0 0.06em; display: inline-block; }
+.msg-text.only-emoji { font-size: 32px; line-height: 1.25; }
+.msg-text.only-emoji img.emoji { width: 1em; height: 1em; }
 .msg-image {
   display: block; margin-top: 3px; max-width: min(420px, 100%); max-height: 280px;
   border-radius: 10px; border: 1px solid var(--border); cursor: pointer; object-fit: contain;
@@ -413,6 +416,20 @@ select.text-input {
 }
 .sticker-pick:hover { border-color: color-mix(in srgb, var(--primary) 55%, var(--border)); transform: translateY(-1px); }
 .sticker-pick img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.emoji-popover {
+  max-width: 1100px; margin: 0 auto 8px; padding: 10px 12px; max-height: 300px;
+  overflow-y: auto; background: var(--bg-elev); border: 1px solid var(--border);
+  border-radius: 12px; box-shadow: 0 12px 32px rgb(0 0 0 / 35%);
+}
+.emoji-cat-label { font-size: 11px; font-weight: 700; color: var(--text-faint); text-transform: uppercase; letter-spacing: .04em; margin: 8px 2px 6px; }
+.emoji-cat-label:first-child { margin-top: 0; }
+.emoji-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(38px, 1fr)); gap: 4px; }
+.emoji-pick {
+  height: 38px; font-size: 22px; line-height: 1; border-radius: 8px; cursor: pointer;
+  display: grid; place-items: center; background: transparent; border: none;
+}
+.emoji-pick:hover { background: var(--bg-hover); transform: scale(1.15); }
+#emoji-toggle.active { background: var(--bg-hover); color: var(--primary); }
 
 /* ----- soundboard / stickers ----- */
 .card-grid {

@@ -110,6 +110,10 @@ impl PeerGroup {
     }
 }
 
+fn default_music_volume() -> f32 {
+    0.85
+}
+
 pub fn make_badge(name: &str) -> String {
     let initials: String = name
         .split_whitespace()
@@ -173,6 +177,8 @@ pub struct AppConfig {
     pub master_voice_volume: f32,
     pub local_soundboard_volume: f32,
     pub remote_soundboard_volume: f32,
+    #[serde(default = "default_music_volume")]
+    pub music_volume: f32,
     pub overlay_enabled: bool,
     pub overlay_corner: OverlayCorner,
     pub overlay_size: u32,
@@ -207,6 +213,7 @@ impl Default for AppConfig {
             master_voice_volume: 1.0,
             local_soundboard_volume: 0.65,
             remote_soundboard_volume: 0.85,
+            music_volume: 0.85,
             overlay_enabled: true,
             overlay_corner: OverlayCorner::TopRight,
             overlay_size: 168,

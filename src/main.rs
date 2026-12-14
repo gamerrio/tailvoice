@@ -9,6 +9,7 @@ mod codec;
 mod config;
 mod ipc;
 mod media;
+mod music;
 mod net;
 mod overlay;
 mod protocol;

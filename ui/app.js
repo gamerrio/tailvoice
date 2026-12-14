@@ -47,6 +47,8 @@
     settingsSig: "",
     quickSig: "",
     soundSig: "",
+    musicSig: "",
+    debounceTimers: {},
     stickerSig: "",
     drawerSig: "",
     rosterSig: "",
@@ -63,6 +65,15 @@
     muteOverride: null,
     deafenOverride: null,
   };
+
+  /* Debounce rapid slider input (live volume), firing once typing/dragging settles. */
+  function debounceCmd(key, ms, fn) {
+    if (S.debounceTimers[key]) window.clearTimeout(S.debounceTimers[key]);
+    S.debounceTimers[key] = window.setTimeout(() => {
+      delete S.debounceTimers[key];
+      fn();
+    }, ms);
+  }
 
   function cmd(name, args) {
     if (!invoke) return Promise.resolve();
@@ -225,11 +236,59 @@
     }
   }
 
+  /* Emoji are sent as plain Unicode text (works over the wire and in stored
+     history) and rendered here as Twemoji images from the local
+     `ui/twemoji/` folder (see scripts/fetch-twemoji.sh). No CDN requests:
+     if the bundled SVGs are absent or fail to load, the native emoji glyph
+     is shown instead, so chat never breaks. */
+  const TWEMOJI_BASE = "twemoji/";
+  let twemojiState = "unknown"; // "unknown" | "ok" | "off"
+  fetch(`${TWEMOJI_BASE}1f600.svg`, { method: "HEAD" })
+    .then((r) => {
+      twemojiState = r.ok ? "ok" : "off";
+    })
+    .catch(() => {
+      twemojiState = "off";
+    });
+  const EMOJI_RE =
+    /(?:[\u{1F1E6}-\u{1F1FF}]{2}|[0-9#*]\uFE0F\u20E3|[\u{1F000}-\u{1FAFF}\u{203C}\u{2049}\u{2122}\u{2139}\u{2194}-\u{2199}\u{21A9}\u{21AA}\u{231A}-\u{231B}\u{23E9}-\u{23F3}\u{23F8}-\u{23FA}\u{25AA}-\u{25FE}\u{2600}-\u{27BF}\u{2934}-\u{2935}\u{2B05}-\u{2B07}\u{2B1B}-\u{2B1C}\u{2B50}\u{2B55}\u{3030}\u{303D}\u{3297}\u{3299}]\uFE0F?(?:[\u{1F3FB}-\u{1F3FF}]\uFE0F?)?(?:\u200D[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]\uFE0F?(?:[\u{1F3FB}-\u{1F3FF}]\uFE0F?)?)*)/gu;
+
+  function twemojiImg(emoji) {
+    const cps = [...emoji].map((ch) => ch.codePointAt(0).toString(16));
+    const primary = cps.join("-");
+    const stripped = cps.filter((c) => c !== "fe0f").join("-");
+    const fallback =
+      stripped !== primary ? ` data-fallback="${TWEMOJI_BASE}${stripped}.svg"` : "";
+    return `<img class="emoji" draggable="false" loading="lazy" src="${TWEMOJI_BASE}${primary}.svg"${fallback} alt="${emoji}" title="${emoji}" onerror="if(this.dataset.fallback){this.src=this.dataset.fallback;delete this.dataset.fallback;}else{this.replaceWith(document.createTextNode(this.alt))}">`;
+  }
+
+  /* Replace emoji in text nodes only (never inside tag attributes). */
+  function emojify(html) {
+    if (twemojiState === "off") return html;
+    return html
+      .split(/(<[^>]*>)/g)
+      .map((seg) =>
+        seg.startsWith("<") ? seg : seg.replace(EMOJI_RE, (m) => twemojiImg(m))
+      )
+      .join("");
+  }
+
+  function isEmojiOnly(text) {
+    const t = String(text || "").trim();
+    if (!t) return false;
+    EMOJI_RE.lastIndex = 0;
+    const stripped = t.replace(EMOJI_RE, "");
+    EMOJI_RE.lastIndex = 0;
+    return stripped.trim() === "" && /\S/.test(t) && /\p{Extended_Pictographic}|[\u{1F000}-\u{1FAFF}]/u.test(t);
+  }
+
   function linkify(text) {
-    return esc(text).replace(
-      /(https?:\/\/[^\s<]+)/g,
-      (url) =>
-        `<a href="#" data-action="open_url" data-url="${url.replace(/"/g, "&quot;")}">${url}</a>`
+    return emojify(
+      esc(text).replace(
+        /(https?:\/\/[^\s<]+)/g,
+        (url) =>
+          `<a href="#" data-action="open_url" data-url="${url.replace(/"/g, "&quot;")}">${url}</a>`
+      )
     );
   }
 
@@ -316,6 +375,7 @@
     renderQuick();
     renderChat();
     renderSoundboard();
+    renderMusic();
     renderStickers();
     renderSettings();
     renderToast();
@@ -547,6 +607,7 @@
   const TAB_META = {
     chat: ["chat", "Chat", "Peer-to-peer chat · media of any size · stored locally"],
     soundboard: ["soundboard", "Soundboard", "Local playback is instant · everyone hears it live"],
+    music: ["headphones", "Music", "Queue songs · auto-advance · everyone hears it live"],
     stickers: ["sticker", "Stickers", "Tap a sticker to send it to every connected peer"],
     settings: ["settings", "Settings", "Audio, squads, hotkeys, overlay and storage"],
   };
@@ -620,7 +681,8 @@
     const author = entry.sender || "Unknown";
     let inner = "";
     if (body.kind === "text") {
-      inner = `<div class="msg-text">${linkify(body.text || "")}</div>`;
+      const onlyEmoji = isEmojiOnly(body.text || "");
+      inner = `<div class="msg-text${onlyEmoji ? " only-emoji" : ""}">${linkify(body.text || "")}</div>`;
     } else if (body.kind === "system") {
       return `<div class="chat-system">${esc(body.text || "")}</div>`;
     } else if (body.kind === "sticker") {
@@ -635,15 +697,20 @@
           body.name || "image"
         )}" loading="lazy" data-action="lightbox" data-src="${esc(
           mediaUrl(body.path)
-        )}" data-label="${esc(body.name || "image")}">`;
+        )}" data-label="${esc(body.name || "image")}">
+          <div class="row gap8" style="margin-top:6px">
+            <button class="ghost sm" data-action="save_media_file" data-path="${esc(body.path)}">Save a copy…</button>
+            <button class="ghost sm" data-action="open_path" data-path="${esc(body.path)}">Open</button>
+          </div>`;
       } else {
         inner = `
           <div class="file-card" data-action="open_path" data-path="${esc(body.path)}">
             <div class="file-icon">${icon("file")}</div>
             <div class="file-meta">
               <div class="file-name">${esc(body.name || "file")}</div>
-              <div class="file-size">${formatSize(body.size)} · click to open</div>
+              <div class="file-size">${formatSize(body.size)} · downloaded to your media folder · click to open</div>
             </div>
+            <button class="ghost sm" data-action="save_media_file" data-path="${esc(body.path)}">Save a copy…</button>
           </div>`;
       }
     }
@@ -682,9 +749,9 @@
         avatar(group.name)
       )}</div>
           <h2>${esc(group.name || "Your squad")}</h2>
-          <p>Chat, drop files of any size, fire soundboard clips and send stickers. Everything stays on your machines.</p>
+          <p>Chat, host files of any size for your squad (they download automatically and can save a copy), fire soundboard clips, queue music and send stickers. Everything stays on your machines.</p>
           <div class="row">
-            <button class="ghost" data-action="pick_media">${icon("image")}Share files</button>
+            <button class="ghost" data-action="pick_host_file">${icon("file")}Host file</button>
             <button class="ghost" data-action="tab" data-tab="soundboard">${icon(
         "soundboard"
       )}Soundboard</button>
@@ -746,6 +813,68 @@
       </button>`
         )
         .join("")
+    );
+  }
+
+  function renderMusic() {
+    const snap = S.snap;
+    if (!snap || !snap.music) return;
+    const music = snap.music;
+    // Keep the volume slider in sync without fighting an active drag.
+    const volInput = document.querySelector('input[data-setting="music_volume"]');
+    if (volInput && document.activeElement !== volInput) {
+      const v = music.volume == null ? 0.85 : music.volume;
+      if (Math.abs(Number(volInput.value) - v) > 0.001) volInput.value = v;
+      updateRangeLabel(volInput);
+    }
+    const sig = JSON.stringify([
+      snap.sounds.map((s) => [s.name, s.path]),
+      music.current && music.current.path,
+      music.queue.map((t) => t.path),
+      music.playing,
+    ]);
+    if (sig === S.musicSig) return;
+    S.musicSig = sig;
+    setHTML(
+      "music-now",
+      music.current
+        ? `<div class="row gap8"><span class="sound-art">${icon("play")}</span><span><strong>${esc(music.current.label || music.current.name)}</strong><br><span class="hint">${music.playing ? "Playing for everyone" : "Queued / starting…"}</span></span></div>`
+        : `<span class="hint">Nothing playing. Pick a track below or press its Queue button.</span>`
+    );
+    setHTML(
+      "music-queue",
+      music.queue && music.queue.length
+        ? music.queue
+            .map(
+              (t, i) => `<div class="field-row"><span>${i + 1}. ${esc(t.label || t.name)}</span><button class="icon-btn xs" data-action="music_queue_remove" data-index="${i}" title="Remove from queue">${icon("trash")}</button></div>`
+            )
+            .join("")
+        : `<span class="hint">Queue is empty — tracks you queue will play here next, automatically.</span>`
+    );
+    const query = (($("music-search") && $("music-search").value) || "").toLowerCase();
+    const items = snap.sounds.filter((s) => s.name.toLowerCase().includes(query));
+    setHTML(
+      "music-grid",
+      items.length
+        ? items
+            .map(
+              (s) => `
+      <div class="sound-card">
+        <div class="sound-top">
+          <span class="sound-art">${icon("headphones")}</span>
+          <span class="sound-meta">
+            <span class="sound-name" title="${esc(s.name)}">${esc(s.name)}</span>
+            <span class="sound-sub">${esc(s.ext.toUpperCase())}</span>
+          </span>
+        </div>
+        <span class="sound-actions">
+          <button class="ghost sm" data-action="music_play" data-name="${esc(s.name)}" data-path="${esc(s.path)}">Play</button>
+          <button class="ghost sm" data-action="music_enqueue" data-name="${esc(s.name)}" data-path="${esc(s.path)}">+ Queue</button>
+        </span>
+      </div>`
+            )
+            .join("")
+        : `<div class="empty">${snap.sounds.length ? "No music matches that search." : "No music yet.<br>Add audio files, queue them, and they auto-advance."}</div>`
     );
   }
 
@@ -1036,6 +1165,7 @@
         ${rangeRow("Voice volume", "audio", "master_voice_volume", cfg.master_voice_volume, 0, 2, 0.05, 100, 0, "%")}
         ${rangeRow("Soundboard (local)", "audio", "local_soundboard_volume", cfg.local_soundboard_volume, 0, 2, 0.05, 100, 0, "%")}
         ${rangeRow("Soundboard (remote)", "audio", "remote_soundboard_volume", cfg.remote_soundboard_volume, 0, 2, 0.05, 100, 0, "%")}
+        ${rangeRow("Music volume", "audio", "music_volume", cfg.music_volume == null ? 0.85 : cfg.music_volume, 0, 2, 0.05, 100, 0, "%")}
         <div class="divider"></div>
         ${switchRow("Push-to-talk (hold instead of voice activation)", "ptt", "value", cfg.push_to_talk)}
         <div class="field">
@@ -1386,6 +1516,9 @@
     renderSidebar();
     renderSettings();
     renderSoundboard();
+    renderMusic();
+    S.musicSig = "";
+    renderMusic();
     renderStickers();
     renderRail();
   }
@@ -1555,6 +1688,68 @@
     });
   }
 
+  /* Curated picker set. scripts/fetch-twemoji.sh reads this list and bundles
+     the matching Twemoji SVGs into ui/twemoji/ (Unicode is still what is
+     sent over the wire, so peers without the bundle see the native glyph). */
+  const EMOJI_PICKER = [
+    ["Smileys", "😀 😃 😄 😁 😆 😅 🤣 😂 🙂 🙃 🫠 😉 😊 😇 🥰 😍 🤩 😘 😗 😙 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🫢 🤫 🤔 🫡 🤨 😐 😑 😶 🫥 😶‍🌫️ 😏 😒 🙄 😬 😮‍💨 🤥 🫨 😌 😔 😪 🤤 😴 😷 🤒 🤕 🤢 🤮 🤧 🥵 🥶 🥴 😵 😵‍💫 🤯 🤠 🥳 🥸 😎 🤓 🧐"],
+    ["Faces & emotion", "😕 😟 🙁 ☹️ 😮 😯 😲 😳 🥺 🦄 😦 😧 😨 😰 😥 😢 😭 😱 😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 😈 👿 💀 ☠️ 💩 🤡 👹 👺 👻 👽 👾 🤖"],
+    ["Gestures", "👋 🤚 🖐️ ✋ 🖖 🫳 🫴 👏 🙌 🫶 👐 🤲 🤝 🙏 ✍️ 💅 🤳 💪 🦾 🦿 🦵 🦶 👂 🦻 👃 🧠 🫀 🫁 🦷 🦴 👀 👁️ 👅 👄 🫦"],
+    ["Hands & people", "👍 👎 👊 ✊ 🤛 🤜 👌 🤌 🤏 🤞 🫰 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ 🫵 👉 👶 🧒 👦 👧 🧑 👱 👨 🧔 👩 🧓 👴 👵 🙍 🙎 🙅 🙆 💁 🙋 🧏 🙇 🤦 🤷"],
+    ["Hearts", "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 ☮️ ✝️ ☪️ 🕉️ ☸️ ✡️ 🔯 🕎 ☯️ ☦️ 🛐 ⛎ 🔮 📿 🧿"],
+    ["Animals", "🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐻‍❄️ 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🙈 🙉 🙊 🐒 🐔 🐧 🐦 🦆 🦉 🦇 🐺 🐗 🐴 🦄 🐝 🐛 🦋 🐌 🐞 🐜 🦟 🦗 🕷️ 🐢 🐍 🦎 🦖 🦕 🐙 🦑 🦐 🦀 🐡 🐠 🐟 🐬 🐳 🐋 🦈"],
+    ["Food & drink", "🍏 🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🫐 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🍆 🥑 🥦 🥬 🥒 🌶️ 🫑 🌽 🥕 🫒 🧄 🧅 🥔 🍠 🥐 🥯 🍞 🧀 🍳 🍔 🍟 🌭 🍕 🌮 🌯 🍿 🍩 🍪 🎂 🍰 🧁 🍫 🍬 🍭 ☕ 🍵 🍺 🍻 🥂 🍷 🥃 🍸"],
+    ["Objects & symbols", "⚽ 🏀 🏈 ⚾ 🎾 🏐 🎱 🎳 ⛳ 🚗 🚕 🚙 🚌 🚓 🚑 🚒 ✈️ 🚀 🛸 🚁 ⛵ 🚲 🛴 🏍️ ⌚ 📱 💻 ⌨️ 🖥️ 🖨️ 💾 💿 📷 🔋 🔌 💡 🔦 🕯️ 🧯 🛠️ 🔨 ⚙️ 🧰 🔧 🔩 ⚖️ 🔬 🧪 🧬 📚 📖 ✏️ 📌 ✂️ 🔑 🔒 🔓 🔔 🔕 📣 📢 💬 💭 🗯️ ♨️ 🚫 ⛔ 🔞 ☢️ ☣️ ⬆️ ⬇️ ➡️ ⬅️ ↕️ ↔️ ↩️ ↪️ ⤴️ ⤵️ 🔀 🔁 🔂 ▶️ ⏸️ ⏹️ ⏺️ ⏭️ ⏮️ ⏩ ⏪ ⏫ ⏬ ⏸️ ⏏️ 🔼 🔽"],
+    ["Nature & misc", "🔥 ✨ ⭐ 🌟 💫 💥 ☄️ 🌈 ☀️ 🌤️ ⛈️ 🌩️ 🌧️ 🌦️ 🌨️ ❄️ ☃️ ⛄ 🌊 🌋 🏔️ 🏝️ 🏖️ 🌍 🌎 🌏 🪐 🌕 🌙 ⭐ 🌑 🌒 🌓 🌔 🌕 🌖 🌗 🌘 🌙"],
+  ].map(([label, emojis]) => ({ label, emojis: emojis.split(" ").filter(Boolean) }));
+
+  function renderEmojiPicker() {
+    const pop = $("emoji-popover");
+    if (!pop || pop.dataset.built) return;
+    pop.dataset.built = "1";
+    pop.innerHTML = EMOJI_PICKER.map(
+      ({ label, emojis }) => `
+        <div class="emoji-cat-label">${esc(label)}</div>
+        <div class="emoji-grid">
+          ${emojis.map((e) => `<button type="button" class="emoji-pick" data-action="emoji_pick" data-emoji="${esc(e)}" title="${esc(e)}">${esc(e)}</button>`).join("")}
+        </div>`
+    ).join("");
+  }
+
+  function closeEmojiPicker(refocus = true) {
+    const pop = $("emoji-popover");
+    if (pop) pop.classList.add("hidden");
+    const btn = $("emoji-toggle");
+    if (btn) btn.classList.remove("active");
+    if (refocus) {
+      const input = $("chat-input");
+      if (input) input.focus();
+    }
+  }
+
+  function toggleEmojiPicker() {
+    const pop = $("emoji-popover");
+    if (!pop) return;
+    renderEmojiPicker();
+    const willOpen = pop.classList.contains("hidden");
+    pop.classList.toggle("hidden", !willOpen);
+    const btn = $("emoji-toggle");
+    if (btn) btn.classList.toggle("active", willOpen);
+    if (willOpen) {
+      const input = $("chat-input");
+      if (input) input.focus();
+    }
+  }
+
+  function insertEmoji(emoji) {
+    const input = $("chat-input");
+    if (!input) return;
+    const start = input.selectionStart == null ? input.value.length : input.selectionStart;
+    const end = input.selectionEnd == null ? start : input.selectionEnd;
+    input.setRangeText(emoji, start, end, "end");
+    input.focus();
+  }
+
   function sendChat() {
     const input = $("chat-input");
     if (!input) return;
@@ -1575,7 +1770,9 @@
 
   function importDropped(paths) {
     if (!Array.isArray(paths) || !paths.length) return;
-    if (S.tab === "soundboard") {
+    if (S.tab === "music") {
+      cmd("import_paths", { kind: "music", paths });
+    } else if (S.tab === "soundboard") {
       cmd("import_paths", { kind: "sound", paths });
     } else if (S.tab === "stickers") {
       const images = paths.filter((p) => /\.(png|jpe?g|jfif|gif|webp|bmp)$/i.test(p));
@@ -1718,13 +1915,45 @@
       case "send_chat":
         sendChat();
         break;
+      case "toggle_emoji_picker":
+        toggleEmojiPicker();
+        break;
+      case "emoji_pick":
+        insertEmoji(data.emoji || "");
+        break;
       case "toggle_sticker_drawer":
         S.drawerOpen = !S.drawerOpen;
         S.drawerSig = "";
         renderStickerDrawer();
         break;
       case "pick_media":
-        cmd("pick_files", { kind: "media", multiple: true });
+      case "pick_host_file":
+        cmd("pick_host_file");
+        break;
+      case "save_media_file":
+        cmd("save_media_file", { path: data.path });
+        break;
+      case "pick_music":
+        cmd("pick_music");
+        break;
+      case "music_play":
+        cmd("music_play", { name: data.name, path: data.path });
+        break;
+      case "music_enqueue":
+        cmd("music_enqueue", { name: data.name, path: data.path });
+        break;
+      case "music_next":
+      case "music_skip":
+        cmd("music_next");
+        break;
+      case "music_stop":
+        cmd("music_stop");
+        break;
+      case "music_queue_clear":
+        cmd("music_queue_clear");
+        break;
+      case "music_queue_remove":
+        cmd("music_queue_remove", { index: Number(data.index) });
         break;
       case "pick_sound":
         cmd("pick_files", { kind: "sound", multiple: true });
@@ -1854,6 +2083,7 @@
     const target = ev.target.closest("[data-action]");
     if (!target) {
       if (!ev.target.closest(".dropdown")) closeAllDropdowns();
+      if (!ev.target.closest("#emoji-popover")) closeEmojiPicker(false);
       return;
     }
     if (target.dataset.action === "lightbox" || target.dataset.action === "open_path") {
@@ -1878,7 +2108,17 @@
       queueAudio(`overlay:${el.dataset.field}`, Number(el.value));
     } else if (el.dataset.setting === "peer_volume") {
       updateRangeLabel(el);
-      cmd("set_peer_volume", { addr: el.dataset.addr, volume: Number(el.value) });
+      const addr = el.dataset.addr;
+      const value = Number(el.value);
+      debounceCmd(`peer_volume:${addr}`, 120, () =>
+        cmd("set_peer_volume", { addr, volume: value })
+      );
+    } else if (el.dataset.setting === "music_volume") {
+      updateRangeLabel(el);
+      const value = Number(el.value);
+      debounceCmd("music_volume", 120, () =>
+        cmd("music_set_volume", { volume: value })
+      );
     } else if (el.dataset.setting === "theme") {
       /* select fires change */
     }
@@ -1930,6 +2170,11 @@
         closeModal();
         return;
       }
+      const emojiPop = $("emoji-popover");
+      if (emojiPop && !emojiPop.classList.contains("hidden")) {
+        closeEmojiPicker();
+        return;
+      }
       if (S.drawerOpen) {
         S.drawerOpen = false;
         S.drawerSig = "";
@@ -1966,13 +2211,16 @@
     }
   });
 
-  ["sound-search", "sticker-search"].forEach((id) => {
+  ["sound-search", "music-search", "sticker-search"].forEach((id) => {
     const input = $(id);
     if (!input) return;
     input.addEventListener("input", () => {
       if (id === "sound-search") {
         S.soundSig = "";
         renderSoundboard();
+      } else if (id === "music-search") {
+        S.musicSig = "";
+        renderMusic();
       } else {
         S.stickerSig = "";
         renderStickers();

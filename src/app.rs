@@ -18,6 +18,7 @@ use crate::net::{
     AutoSync, NetCommand, NetworkHandle, PeerInfo, ReceivedChatEvent, ReceivedMediaEvent,
     ReceivedStickerEvent,
 };
+use crate::music::{MusicQueue, MusicTrack};
 use crate::overlay::{start_overlay_backend, OverlaySettings, OverlayShared};
 use crate::protocol::FileKind;
 use crossbeam_channel::{Receiver, Sender};
@@ -99,6 +100,8 @@ fn ext_of(path: &Path) -> String {
 #[derive(Clone, Debug)]
 enum UiEvent {
     Picked { kind: FileKind, path: PathBuf },
+    MusicPicked { path: PathBuf },
+    Notice { message: String },
 }
 
 enum AudioCtl {
@@ -158,6 +161,7 @@ pub struct AppCore {
     peer_volumes: HashMap<SocketAddr, f32>,
     sounds: Vec<SoundEntry>,
     stickers: Vec<StickerEntry>,
+    music_queue: MusicQueue,
     input_devices: Vec<String>,
     output_devices: Vec<String>,
     toast: Option<(String, Instant)>,
@@ -239,6 +243,21 @@ pub struct StatusView {
 }
 
 #[derive(Serialize, Clone)]
+pub struct MusicTrackView {
+    pub name: String,
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct MusicView {
+    pub current: Option<MusicTrackView>,
+    pub queue: Vec<MusicTrackView>,
+    pub volume: f32,
+    pub playing: bool,
+}
+
+#[derive(Serialize, Clone)]
 pub struct Snapshot {
     pub config: AppConfig,
     pub active_group: usize,
@@ -246,6 +265,7 @@ pub struct Snapshot {
     pub roster: Vec<RosterView>,
     pub sounds: Vec<ItemView>,
     pub stickers: Vec<ItemView>,
+    pub music: MusicView,
     pub devices: DevicesView,
     pub paths: PathsView,
     pub status: StatusView,
@@ -313,6 +333,7 @@ impl AppCore {
             peer_volumes: HashMap::new(),
             sounds,
             stickers,
+            music_queue: MusicQueue::new(),
             input_devices,
             output_devices,
             toast: None,
@@ -365,6 +386,7 @@ impl AppCore {
             master_voice_volume: self.config.master_voice_volume,
             local_soundboard_volume: self.config.local_soundboard_volume,
             remote_soundboard_volume: self.config.remote_soundboard_volume,
+            music_volume: self.config.music_volume.clamp(0.0, 2.0),
         };
     }
 
@@ -469,6 +491,100 @@ impl AppCore {
         match self.media.find_sound(query) {
             Some(entry) => self.play_sound_entry(&entry),
             None => self.notify(format!("Sound not found: {query}")),
+        }
+    }
+
+    // ----- music queue ----------------------------------------------------
+    // Progressive streaming would need a new wire protocol + seekable decode;
+    // instead a track is decoded whole (like a soundboard clip, cached by
+    // `load_sound_pcm`) and queued here. Peers hear it via the soundboard
+    // pacer (`AudioKind::Soundboard`).
+
+    fn resolve_music_track(&self, name: Option<String>, path: Option<String>) -> Result<MusicTrack, String> {
+        if let Some(path) = path.as_deref().filter(|p| !p.trim().is_empty()) {
+            let p = PathBuf::from(path);
+            if p.is_file() {
+                let label = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+                    p.file_stem().and_then(|s| s.to_str()).unwrap_or("track").to_string()
+                });
+                return Ok(MusicTrack::new(label, p));
+            }
+        }
+        let query = name.or(path).unwrap_or_default();
+        let query = query.trim().to_string();
+        if query.is_empty() {
+            return Err("Choose a track to play".into());
+        }
+        match self.media.find_sound(&query) {
+            Some(entry) => Ok(MusicTrack::new(entry.name, entry.path)),
+            None => Err(format!("Music not found: {query}")),
+        }
+    }
+
+    fn start_music_track(&mut self, track: MusicTrack) -> Result<(), String> {
+        match self.media.load_sound_pcm(&track.path) {
+            Ok(pcm) => {
+                self.audio.music_play(pcm);
+                let label = track.label();
+                self.music_queue.play_now(track);
+                self.notify(format!("Playing music: {label}"));
+                Ok(())
+            }
+            Err(err) => Err(format!("Could not play {}: {err}", track.name)),
+        }
+    }
+
+    /// Promote the next queued track; skips tracks that fail to decode.
+    fn play_next_music(&mut self) -> bool {
+        loop {
+            let Some(track) = self.music_queue.advance().cloned() else {
+                return false;
+            };
+            match self.start_music_track(track) {
+                Ok(()) => return true,
+                Err(err) => self.notify(err),
+            }
+        }
+    }
+
+    fn music_play(&mut self, track: MusicTrack) -> Result<(), String> {
+        if self.music_queue.current().is_none() && !self.audio.music_is_active() {
+            match self.start_music_track(track.clone()) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    // Fall back to queueing so a later download/retry can play it.
+                    self.music_queue.enqueue(track);
+                    Err(err)
+                }
+            }
+        } else {
+            let idx = self.music_queue.enqueue(track);
+            self.notify(format!("Queued music at position {}", idx + 1));
+            Ok(())
+        }
+    }
+
+    fn music_enqueue(&mut self, track: MusicTrack) -> Result<(), String> {
+        let idx = self.music_queue.enqueue(track);
+        if self.music_queue.current().is_none() {
+            // Nothing playing: start the head of the queue right away.
+            if self.play_next_music() {
+                Ok(())
+            } else {
+                Err("Queued track could not be played".into())
+            }
+        } else {
+            self.notify(format!("Queued music at position {}", idx + 1));
+            Ok(())
+        }
+    }
+
+    /// Auto-advance when the monitor + network pacer have both finished.
+    fn advance_music_if_finished(&mut self) {
+        if self.music_queue.current().is_some() && !self.audio.music_is_active() {
+            if !self.play_next_music() {
+                self.notify("Music queue finished");
+            }
         }
     }
 
@@ -591,13 +707,33 @@ impl AppCore {
                 FileKind::Sound => {
                     self.notify(format!("Synced sound: {}", event.name));
                     self.sounds = self.media.scan_sounds();
+                    // A download can unblock a queued track that was waiting
+                    // for this file: start the queue if nothing is playing.
+                    if self.music_queue.current().is_none()
+                        && !self.music_queue.is_empty()
+                    {
+                        self.play_next_music();
+                    }
                 }
             }
         }
 
         while let Ok(event) = self.ui_rx.try_recv() {
-            let UiEvent::Picked { kind, path } = event;
-            self.handle_picked(kind, path);
+            match event {
+                UiEvent::Picked { kind, path } => self.handle_picked(kind, path),
+                UiEvent::Notice { message } => self.notify(message),
+                UiEvent::MusicPicked { path } => {
+                    let label = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("track")
+                        .to_string();
+                    let track = MusicTrack::new(label, path);
+                    if let Err(err) = self.music_enqueue(track) {
+                        self.notify(err);
+                    }
+                }
+            }
         }
 
         while let Ok(cmd) = self.cmd_rx.try_recv() {
@@ -609,6 +745,8 @@ impl AppCore {
                 self.toast = None;
             }
         }
+
+        self.advance_music_if_finished();
     }
 
     fn handle_picked(&mut self, kind: FileKind, path: PathBuf) {
@@ -698,12 +836,70 @@ impl AppCore {
         ));
     }
 
+    fn spawn_music_picker(&self) {
+        let tx = self.ui_tx.clone();
+        std::thread::Builder::new()
+            .name("tailvoice-music-dialog".into())
+            .spawn(move || {
+                let dialog = rfd::FileDialog::new()
+                    .set_title("Add music to queue")
+                    .add_filter(
+                        "Audio",
+                        &["wav", "mp3", "ogg", "flac", "m4a", "aac", "opus"],
+                    );
+                if let Some(paths) = dialog.pick_files() {
+                    for path in paths {
+                        let _ = tx.send(UiEvent::MusicPicked { path });
+                    }
+                }
+            })
+            .ok();
+    }
+
+    /// Let the user pick where to save a received file (native save dialog),
+    /// then copy the already-downloaded file there.
+    fn spawn_save_file_dialog(&self, src: PathBuf) {
+        let tx = self.ui_tx.clone();
+        std::thread::Builder::new()
+            .name("tailvoice-save-dialog".into())
+            .spawn(move || {
+                let file_name = src
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let dest = rfd::FileDialog::new()
+                    .set_title("Save file")
+                    .set_file_name(&file_name)
+                    .save_file();
+                let message = match dest {
+                    Some(dest) => match std::fs::copy(&src, &dest) {
+                        Ok(_) => format!("Saved copy to {}", dest.display()),
+                        Err(e) => format!("Save failed: {e}"),
+                    },
+                    None => "Save cancelled".to_string(),
+                };
+                let _ = tx.send(UiEvent::Notice { message });
+            })
+            .ok();
+    }
+
     fn spawn_picker(&self, kind: FileKind, multiple: bool) {
+        self.spawn_picker_titled(kind, multiple, "");
+    }
+
+    fn spawn_picker_titled(&self, kind: FileKind, multiple: bool, title: &str) {
+        let title = title.to_string();
         let tx = self.ui_tx.clone();
         std::thread::Builder::new()
             .name("tailvoice-file-dialog".into())
             .spawn(move || {
                 let dialog = rfd::FileDialog::new();
+                let dialog = if title.is_empty() {
+                    dialog
+                } else {
+                    dialog.set_title(title)
+                };
                 let dialog = match kind {
                     FileKind::Sound => dialog.add_filter(
                         "Audio",
@@ -864,6 +1060,18 @@ impl AppCore {
 
         let audio = self.audio_status.lock().unwrap().clone();
 
+        let track_view = |t: &MusicTrack| MusicTrackView {
+            name: t.name.clone(),
+            label: t.label(),
+            path: t.path.to_string_lossy().into_owned(),
+        };
+        let music = MusicView {
+            current: self.music_queue.current().map(&track_view),
+            queue: self.music_queue.queued().iter().map(|t| track_view(t)).collect(),
+            volume: self.audio.music_volume(),
+            playing: self.audio.music_is_active(),
+        };
+
         Snapshot {
             config: self.config.clone(),
             active_group: self.active_group_idx(),
@@ -871,6 +1079,7 @@ impl AppCore {
             roster: self.roster(),
             sounds,
             stickers,
+            music,
             devices: DevicesView {
                 inputs: self.input_devices.clone(),
                 outputs: self.output_devices.clone(),
@@ -1033,7 +1242,8 @@ impl AppCore {
             }
             "set_peer_volume" => {
                 let addr = addr("addr")?;
-                let volume = f("volume")?.clamp(0.0, 2.0);
+                // Accept both { volume } (current UI) and legacy { value }.
+                let volume = f("volume").or_else(|_| f("value"))?.clamp(0.0, 2.0);
                 self.peer_volumes.insert(addr, volume);
                 self.audio.set_peer_volume(addr, volume);
             }
@@ -1063,21 +1273,127 @@ impl AppCore {
                 self.audio.stop_all_sounds();
                 self.notify("Stopped all soundboard clips");
             }
+            "music_play" => {
+                let track = self.resolve_music_track(
+                    args.get("name").and_then(Value::as_str).map(ToString::to_string),
+                    args.get("path").and_then(Value::as_str).map(ToString::to_string),
+                )?;
+                if let Err(err) = self.music_play(track) {
+                    return Err(err);
+                }
+            }
+            "music_enqueue" => {
+                let track = self.resolve_music_track(
+                    args.get("name").and_then(Value::as_str).map(ToString::to_string),
+                    args.get("path").and_then(Value::as_str).map(ToString::to_string),
+                )?;
+                if let Err(err) = self.music_enqueue(track) {
+                    return Err(err);
+                }
+            }
+            "music_queue_remove" => {
+                let idx = u("index")?;
+                match self.music_queue.remove(idx) {
+                    Some(track) => self.notify(format!("Removed {} from music queue", track.label())),
+                    None => return Err("No queued track at that position".into()),
+                }
+            }
+            "music_queue_clear" => {
+                self.music_queue.clear_queue();
+                self.notify("Cleared music queue");
+            }
+            "music_next" => {
+                self.audio.music_stop();
+                if !self.play_next_music() {
+                    self.music_queue.stop();
+                    self.notify("Music queue finished");
+                }
+            }
+            "music_skip" => {
+                self.audio.music_stop();
+                if !self.play_next_music() {
+                    self.music_queue.stop();
+                    self.notify("Music queue finished");
+                }
+            }
+            "music_stop" => {
+                self.audio.music_stop();
+                self.music_queue.stop();
+                self.notify("Stopped music");
+            }
+            "music_set_volume" => {
+                // Accept both { volume } (current UI) and legacy { value }.
+                let volume = f("volume").or_else(|_| f("value"))?.clamp(0.0, 2.0);
+                self.config.music_volume = volume;
+                self.audio.music_set_volume(volume);
+                self.mark_dirty();
+            }
             "pick_files" => {
-                let kind = file_kind_from_str(&s("kind")?).ok_or("unknown file kind")?;
+                let kind_str = s("kind")?;
+                if kind_str.eq_ignore_ascii_case("music") {
+                    self.spawn_music_picker();
+                    return Ok(());
+                }
+                let kind = file_kind_from_str(&kind_str).ok_or("unknown file kind")?;
                 let multiple = args
                     .get("multiple")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
                 self.spawn_picker(kind, multiple);
             }
+            "pick_music" => {
+                self.spawn_music_picker();
+            }
+            "pick_host_file" => {
+                // "Host file": pick any file and share it to connected peers
+                // via the same ChatMedia transfer path as share_media.
+                self.spawn_picker_titled(
+                    FileKind::ChatMedia,
+                    true,
+                    "Host file — send to connected peers",
+                );
+            }
             "import_paths" => {
-                let kind = file_kind_from_str(&s("kind")?).ok_or("unknown file kind")?;
+                let kind_str = s("kind")?;
+                if kind_str.eq_ignore_ascii_case("music") {
+                    if let Some(paths) = args.get("paths").and_then(Value::as_array) {
+                        for path in paths.iter().filter_map(Value::as_str) {
+                            let p = PathBuf::from(path);
+                            let label = p
+                                .file_stem()
+                                .and_then(|stem| stem.to_str())
+                                .unwrap_or("track")
+                                .to_string();
+                            if let Err(err) = self.music_enqueue(MusicTrack::new(label, p)) {
+                                self.notify(err);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                let kind = file_kind_from_str(&kind_str).ok_or("unknown file kind")?;
                 if let Some(paths) = args.get("paths").and_then(Value::as_array) {
                     for path in paths.iter().filter_map(Value::as_str) {
                         self.handle_picked(kind, PathBuf::from(path));
                     }
                 }
+            }
+            "host_file" => {
+                // Host a file for connected peers (alias of share_media).
+                if let Some(paths) = args.get("paths").and_then(Value::as_array) {
+                    for path in paths.iter().filter_map(Value::as_str) {
+                        self.share_media_path(PathBuf::from(path));
+                    }
+                } else if let Ok(path) = s("path") {
+                    self.share_media_path(PathBuf::from(path));
+                }
+            }
+            "save_media_file" => {
+                let path = PathBuf::from(s("path")?);
+                if !path.is_file() {
+                    return Err("That file has not finished downloading yet".into());
+                }
+                self.spawn_save_file_dialog(path);
             }
             "share_media" => {
                 if let Some(paths) = args.get("paths").and_then(Value::as_array) {
@@ -1190,6 +1506,10 @@ impl AppCore {
                     }
                     "remote_soundboard_volume" => {
                         self.config.remote_soundboard_volume = value.clamp(0.0, 2.0)
+                    }
+                    "music_volume" => {
+                        self.config.music_volume = value.clamp(0.0, 2.0);
+                        self.audio.music_set_volume(value);
                     }
                     _ => return Err(format!("unknown audio field '{field}'")),
                 }
@@ -1414,6 +1734,7 @@ impl AppCore {
                 master_voice_volume: config.master_voice_volume,
                 local_soundboard_volume: config.local_soundboard_volume,
                 remote_soundboard_volume: config.remote_soundboard_volume,
+                music_volume: config.music_volume.clamp(0.0, 2.0),
             },
             config.input_device.clone(),
             config.output_device.clone(),

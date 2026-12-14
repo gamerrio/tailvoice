@@ -28,6 +28,7 @@ pub struct AudioSettings {
     pub master_voice_volume: f32,
     pub local_soundboard_volume: f32,
     pub remote_soundboard_volume: f32,
+    pub music_volume: f32,
 }
 
 impl Default for AudioSettings {
@@ -39,6 +40,7 @@ impl Default for AudioSettings {
             master_voice_volume: 1.0,
             local_soundboard_volume: 0.65,
             remote_soundboard_volume: 0.85,
+            music_volume: 0.85,
         }
     }
 }
@@ -87,6 +89,13 @@ struct ActiveSoundClip {
     net_done_at: Option<Instant>,
 }
 
+struct MusicClip {
+    pcm: Arc<Vec<f32>>,
+    net_cursor: usize,
+    monitor_cursor: usize,
+    net_done_at: Option<Instant>,
+}
+
 pub struct AudioShared {
     pub muted: AtomicBool,
     pub deafened: AtomicBool,
@@ -96,6 +105,7 @@ pub struct AudioShared {
     pub settings: Mutex<AudioSettings>,
     pub peers: Mutex<HashMap<SocketAddr, PeerAudioBuffer>>,
     active_clips: Mutex<Vec<ActiveSoundClip>>,
+    music: Mutex<Option<MusicClip>>,
 }
 
 impl AudioShared {
@@ -109,6 +119,7 @@ impl AudioShared {
             settings: Mutex::new(settings),
             peers: Mutex::new(HashMap::new()),
             active_clips: Mutex::new(Vec::new()),
+            music: Mutex::new(None),
         })
     }
 
@@ -127,6 +138,40 @@ impl AudioShared {
 
     pub fn stop_all_sounds(&self) {
         self.active_clips.lock().unwrap().clear();
+    }
+
+    /// Set the music gain (0.0–2.0). Applied both to the local monitor mix in
+    /// `fill_output_48k` and to the frames the pacer sends peers, so moving
+    /// the slider is audible immediately in both places.
+    pub fn music_set_volume(&self, vol: f32) {
+        self.settings.lock().unwrap().music_volume = vol.clamp(0.0, 2.0);
+    }
+
+    pub fn music_volume(&self) -> f32 {
+        self.settings.lock().unwrap().music_volume
+    }
+
+    pub fn music_play(&self, pcm: Arc<Vec<f32>>) {
+        *self.music.lock().unwrap() = Some(MusicClip {
+            pcm,
+            net_cursor: 0,
+            monitor_cursor: 0,
+            net_done_at: None,
+        });
+    }
+
+    pub fn music_stop(&self) {
+        *self.music.lock().unwrap() = None;
+    }
+
+    /// True while either cursor still has samples to render/send.
+    pub fn music_is_active(&self) -> bool {
+        match &*self.music.lock().unwrap() {
+            Some(clip) => {
+                clip.monitor_cursor < clip.pcm.len() || clip.net_cursor < clip.pcm.len()
+            }
+            None => false,
+        }
     }
 
     #[allow(dead_code)]
@@ -290,10 +335,14 @@ impl AudioShared {
         let settings = self.settings.lock().unwrap().clone();
 
         let mut clips = self.active_clips.lock().unwrap();
+        let mut music = self.music.lock().unwrap();
         if self.deafened.load(Ordering::Relaxed) {
             // Keep local monitoring aligned with the network pacer so that
             // undeafening never replays audio that has already gone out.
             for clip in clips.iter_mut() {
+                clip.monitor_cursor = clip.net_cursor;
+            }
+            if let Some(clip) = music.as_mut() {
                 clip.monitor_cursor = clip.net_cursor;
             }
             out.fill(0.0);
@@ -311,6 +360,12 @@ impl AudioShared {
             for clip in clips.iter_mut() {
                 if let Some(&s) = clip.pcm.get(clip.monitor_cursor) {
                     mix += s * settings.local_soundboard_volume;
+                    clip.monitor_cursor += 1;
+                }
+            }
+            if let Some(clip) = music.as_mut() {
+                if let Some(&s) = clip.pcm.get(clip.monitor_cursor) {
+                    mix += s * settings.music_volume;
                     clip.monitor_cursor += 1;
                 }
             }
@@ -337,6 +392,15 @@ impl AudioShared {
         clips.retain(|clip| {
             clip.monitor_cursor < clip.pcm.len() || clip.net_cursor < clip.pcm.len()
         });
+        let music_done = match &*music {
+            Some(clip) => {
+                clip.monitor_cursor >= clip.pcm.len() && clip.net_cursor >= clip.pcm.len()
+            }
+            None => false,
+        };
+        if music_done {
+            *music = None;
+        }
     }
 }
 
@@ -610,6 +674,44 @@ fn spawn_soundboard_pacer(shared: Arc<AudioShared>, net_tx: Sender<OutboundAudio
                     }
                 }
 
+                // Music rides the same Soundboard wire kind as the
+                // soundboard, at the music gain, so no protocol change is
+                // needed and peers hear the volume change too.
+                {
+                    let music_vol = shared.music_volume();
+                    let deafened = shared.deafened.load(Ordering::Relaxed);
+                    let mut music = shared.music.lock().unwrap();
+                    let done = match music.as_mut() {
+                        Some(clip) => {
+                            let avail = clip.pcm.len().saturating_sub(clip.net_cursor);
+                            if avail == 0 {
+                                let monitor_done =
+                                    clip.monitor_cursor >= clip.pcm.len();
+                                let stalled = clip
+                                    .net_done_at
+                                    .map(|t| t.elapsed() > Duration::from_secs(2))
+                                    .unwrap_or(true);
+                                monitor_done || stalled || deafened
+                            } else {
+                                any_active = true;
+                                let n = avail.min(FRAME_SAMPLES);
+                                for j in 0..n {
+                                    mixed[j] += clip.pcm[clip.net_cursor + j] * music_vol;
+                                }
+                                clip.net_cursor += n;
+                                if clip.net_cursor >= clip.pcm.len() {
+                                    clip.net_done_at = Some(Instant::now());
+                                }
+                                false
+                            }
+                        }
+                        None => false,
+                    };
+                    if done {
+                        *music = None;
+                    }
+                }
+
                 if !any_active {
                     continue;
                 }
@@ -850,6 +952,34 @@ mod tests {
             out.iter().all(|s| (*s - expected).abs() < 1e-6),
             "local monitoring had gaps or discontinuities"
         );
+    }
+
+    #[test]
+    fn music_set_volume_changes_audible_gain() {
+        // Small samples keep tanh() near-linear so gain ratios stay readable.
+        let render = |vol: f32| {
+            let shared = AudioShared::new(AudioSettings::default());
+            shared.music_set_volume(vol);
+            assert_eq!(shared.music_volume(), vol);
+            shared.music_play(Arc::new(vec![0.1; FRAME_SAMPLES]));
+            let mut out = vec![0.0_f32; FRAME_SAMPLES];
+            shared.fill_output_48k(&mut out);
+            out[0]
+        };
+        let silent = render(0.0);
+        let half = render(0.5);
+        let full = render(1.0);
+        assert!(silent.abs() < 1e-9, "volume 0 must be silent, got {silent}");
+        assert!(half.abs() > 0.01 && full.abs() > half.abs());
+        let ratio = full / half;
+        assert!(
+            (ratio - 2.0).abs() < 0.05,
+            "doubling music_set_volume should ~double gain, ratio={ratio}"
+        );
+        // Clamped to the documented 0.0–2.0 range.
+        let shared = AudioShared::new(AudioSettings::default());
+        shared.music_set_volume(9.0);
+        assert_eq!(shared.music_volume(), 2.0);
     }
 
     #[test]
