@@ -842,6 +842,10 @@ impl AppCore {
         }
 
         while let Ok(event) = self.chat_rx.try_recv() {
+            // Streamer-chat style overlay bubble (Windows overlay window /
+            // Linux Wayland queue). Own messages are not echoed.
+            self.overlay
+                .push_chat(event.sender_name.clone(), event.text.clone());
             self.append_chat(
                 event.sender_name,
                 false,
@@ -2897,6 +2901,12 @@ fn spawn_tick(app: AppHandle, core: Arc<Mutex<AppCore>>) {
 }
 
 #[tauri::command]
+pub fn tv_overlay(state: State<'_, CoreHandle>) -> crate::overlay::OverlayView {
+    let guard = state.0.lock().unwrap();
+    guard.overlay.view()
+}
+
+#[tauri::command]
 pub fn tv_snapshot(state: State<'_, CoreHandle>) -> Snapshot {
     let mut guard = state.0.lock().unwrap();
     guard.process_events();
@@ -2995,13 +3005,59 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(CoreHandle(core))
-        .invoke_handler(tauri::generate_handler![tv_snapshot, tv_cmd, tv_quit])
+        .invoke_handler(tauri::generate_handler![tv_snapshot, tv_cmd, tv_overlay, tv_quit])
         .setup(move |app| {
             TRAY_OK.store(build_tray(app.handle()), Ordering::Relaxed);
             spawn_tick(app.handle().clone(), Arc::clone(&tick_core));
+            // Windows overlay: a fullscreen, transparent, click-through,
+            // always-on-top webview (ui/overlay.html) that polls tv_overlay.
+            // Linux/Wayland uses the native backend in overlay::wayland, so
+            // that path stays single-implemented. Note: exclusive-fullscreen
+            // games draw over every topmost window; borderless/windowed
+            // fullscreen (the norm for streamers) shows the overlay fine.
+            #[cfg(windows)]
+            {
+                use tauri::{WebviewUrl, WebviewWindowBuilder};
+                let builder = WebviewWindowBuilder::new(
+                    app,
+                    "overlay",
+                    WebviewUrl::App("overlay.html".into()),
+                )
+                .title("TailVoice Overlay")
+                .transparent(true)
+                .decorations(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .focusable(false)
+                .shadow(false)
+                .resizable(false)
+                .visible(true);
+                let builder = match app.primary_monitor() {
+                    Ok(Some(monitor)) => {
+                        let size = monitor.size();
+                        builder.inner_size(size.width as f64, size.height as f64).position(0.0, 0.0)
+                    }
+                    _ => builder.inner_size(800.0, 600.0),
+                };
+                match builder.build() {
+                    Ok(window) => {
+                        let _ = window.set_ignore_cursor_events(true);
+                    }
+                    Err(err) => eprintln!("overlay window failed to build: {err}"),
+                }
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
+            // The overlay window is a permanent layer, not a closable UI:
+            // never quit to tray / exit because of it.
+            if window.label() != "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                return;
+            }
             match event {
                 WindowEvent::Focused(true) => {
                     if let Some(core) = window.app_handle().try_state::<CoreHandle>() {

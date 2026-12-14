@@ -1555,7 +1555,7 @@
         ${rangeRow("Duration", "overlay", "duration_ms", cfg.overlay_duration_ms, 400, 6000, 100, 1, 0, " ms")}
         ${rangeRow("Margin", "overlay", "margin", cfg.overlay_margin, 0, 200, 2, 1, 0, " px")}
         ${switchRow("Show my own stickers in the overlay", "overlay", "show_own_stickers", cfg.show_own_stickers_in_overlay)}
-        <span class="hint">Native always-on-top overlay is available on Wayland. On Windows and X11 stickers still appear in chat.</span>`
+        <span class="hint">Always-on-top overlay: native on Linux/Wayland, a transparent click-through window on Windows — stickers and chat messages float over borderless/windowed-fullscreen games (exclusive fullscreen draws over any overlay). On X11 they still appear in chat.</span>`
       )
     );
 
