@@ -85,6 +85,7 @@
     theaterKey: "",
     screenDigest: "",
     musicSig: "",
+    filesSig: "",
     musicQueueSig: "",
     seekDrag: false,
     pickerSig: "",
@@ -410,6 +411,7 @@
     renderScreens();
     renderSourcePicker();
     renderMusic();
+    renderFiles();
     renderSoundboard();
     renderStickers();
     renderSettings();
@@ -644,6 +646,7 @@
     soundboard: ["soundboard", "Soundboard", "Local playback is instant · everyone hears it live"],
     stickers: ["sticker", "Stickers", "Tap a sticker to send it to every connected peer"],
     music: ["music", "Music", "Search YouTube and listen together — play/pause/seek sync for everyone, volume stays yours"],
+    files: ["file", "Files", "Host files or folders for the squad to download on demand"],
     settings: ["settings", "Settings", "Audio, squads, hotkeys, overlay and storage"],
   };
 
@@ -943,6 +946,28 @@
     return `${m}:${String(sec).padStart(2, "0")}`;
   }
 
+  function renderFiles() {
+    const snap = S.snap;
+    if (!snap || !snap.files) return;
+    const sig = JSON.stringify(snap.files);
+    if (sig === S.filesSig) return;
+    S.filesSig = sig;
+    const mine = snap.files.mine || [];
+    setHTML(
+      "files-mine",
+      mine.length
+        ? mine.map((f) => `<div class="field-row"><span class="hosted-name" title="${esc(f.path)}">${esc(f.name)}</span><span class="row gap8"><span class="hint">${formatSize(f.size)}</span><button class="icon-btn xs" data-action="host_remove" data-name="${esc(f.name)}" title="Stop hosting">${icon("trash")}</button></span></div>`).join("")
+        : `<span class="hint">Not hosting anything yet.</span>`
+    );
+    const peers = snap.files.peers || [];
+    setHTML(
+      "files-peers",
+      peers.length
+        ? peers.map((p) => `<div class="hosted-peer"><div class="hosted-peer-name">${esc(p.name)}</div>${p.files.map((f) => `<div class="field-row"><span class="hosted-name" title="${esc(f.name)}">${esc(f.name)}</span><span class="row gap8"><span class="hint">${formatSize(f.size)}</span><button class="ghost sm" data-action="download_hosted" data-addr="${esc(p.addr)}" data-name="${esc(f.name)}">Download</button></span></div>`).join("")}</div>`).join("")
+        : `<span class="hint">No connected peers are hosting files right now.</span>`
+    );
+  }
+
   function renderMusic() {
     const snap = S.snap;
     if (!snap || !snap.music) return;
@@ -956,13 +981,26 @@
     if (stateEl) {
       stateEl.textContent = !track
         ? "Search YouTube and press play — the whole squad listens together, queued by whoever picks the track."
+        : music.error && !track.playing
+        ? music.error
         : track.downloading
-        ? "Fetching audio for the squad…"
+        ? `Downloading audio… ${track.download_progress == null ? "" : `${Math.round(track.download_progress * 100)}%`}`
         : !track.loaded
         ? "Waiting for the audio to finish loading…"
         : track.playing
         ? "Playing for everyone — play/pause/seek are synced, volume is yours alone."
         : "Paused for everyone.";
+    }
+    const dlBar = $("music-download-bar");
+    const dlFill = $("music-download-fill");
+    const dlLabel = $("music-download-label");
+    if (dlBar && dlFill && dlLabel) {
+      const pct = track && track.downloading && track.download_progress != null ? Math.round(track.download_progress * 100) : null;
+      dlBar.classList.toggle("hidden", pct == null);
+      if (pct != null) {
+        dlFill.style.width = `${pct}%`;
+        dlLabel.textContent = `Downloading ${pct}%`;
+      }
     }
     const toggle = $("music-toggle");
     if (toggle && track) {
@@ -2232,6 +2270,21 @@
         break;
       case "pick_media":
         cmd("pick_files", { kind: "media", multiple: true });
+        break;
+      case "host_pick_file":
+        cmd("host_pick_file");
+        break;
+      case "host_pick_folder":
+        cmd("host_pick_folder");
+        break;
+      case "host_remove":
+        cmd("host_remove", { name: data.name });
+        break;
+      case "host_clear":
+        cmd("host_clear");
+        break;
+      case "download_hosted":
+        cmd("download_hosted", { addr: data.addr, name: data.name });
         break;
       case "save_media_file":
         cmd("save_media_file", { path: data.path });

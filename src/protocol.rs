@@ -130,6 +130,15 @@ pub enum Packet {
         height: u16,
         data: Vec<u8>,
     },
+    /// A peer's hosted-file catalog (Files tab). Sent in batches; `complete`
+    /// marks the last batch so receivers replace, not append.
+    HostedFiles {
+        files: Vec<(String, u64)>,
+        complete: bool,
+    },
+    /// Ask a peer to send one hosted file (by its advertised relative name)
+    /// back over the normal FileAnnounce/FileChunk transfer.
+    HostDownloadRequest { name: String },
     /// Shared group-music control. `action` is one of the MUSIC_* constants.
     MusicControl {
         seq: u64,
@@ -364,6 +373,20 @@ impl Packet {
                 buf.extend_from_slice(&len.to_le_bytes());
                 buf.extend_from_slice(&data[..len as usize]);
             }
+            Packet::HostedFiles { files, complete } => {
+                buf.push(17);
+                buf.push(u8::from(*complete));
+                let count = files.len().min(u16::MAX as usize) as u16;
+                buf.extend_from_slice(&count.to_le_bytes());
+                for (name, size) in files.iter().take(count as usize) {
+                    write_str(&mut buf, name, 255);
+                    write_u64(&mut buf, *size);
+                }
+            }
+            Packet::HostDownloadRequest { name } => {
+                buf.push(18);
+                write_str(&mut buf, name, 255);
+            }
             Packet::MusicControl {
                 seq,
                 action,
@@ -537,6 +560,24 @@ impl Packet {
                     data,
                 })
             }
+            17 => {
+                let complete = *bytes.get(pos)? != 0;
+                pos += 1;
+                let count_b = bytes.get(pos..pos + 2)?;
+                pos += 2;
+                let count = u16::from_le_bytes([count_b[0], count_b[1]]) as usize;
+                let mut files = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let name = read_str(bytes, &mut pos)?;
+                    let size = read_u64(bytes, &mut pos)?;
+                    files.push((name, size));
+                }
+                Some(Packet::HostedFiles { files, complete })
+            }
+            18 => {
+                let name = read_str(bytes, &mut pos)?;
+                Some(Packet::HostDownloadRequest { name })
+            }
             16 => {
                 let seq = read_u64(bytes, &mut pos)?;
                 let action = *bytes.get(pos)?;
@@ -614,6 +655,11 @@ mod tests {
                 ext: "mp3".into(),
                 name: "airhorn".into(),
             },
+            Packet::HostedFiles {
+                files: vec![("mods/foo/bar.zip".into(), 12345), ("readme.txt".into(), 42)],
+                complete: true,
+            },
+            Packet::HostDownloadRequest { name: "mods/foo/bar.zip".into() },
             Packet::Ping { nonce: 0xDEAD_BEEF },
             Packet::Pong { nonce: 0xDEAD_BEEF },
             Packet::ScreenState {

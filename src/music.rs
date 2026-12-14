@@ -9,8 +9,10 @@
 //! transport control (play/pause/seek) travels over the mesh, and each
 //! listener keeps their own local volume.
 
+use crossbeam_channel::Sender;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,6 +91,93 @@ fn run_yt_dlp_owned(args: &[String]) -> Result<String, String> {
         return Err(tail);
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Like `run_yt_dlp_owned`, but streams stdout so download progress lines
+/// (`--progress-template`) can be forwarded to the UI as 0.0\u20131.0 fractions.
+fn run_yt_dlp_streaming(
+    args: &[String],
+    progress: Option<&Sender<f32>>,
+) -> Result<String, String> {
+    let prefix = yt_dlp_prefix().ok_or_else(|| {
+        "yt-dlp not found. Install it (pip install yt-dlp or your distro package) \
+         so TailVoice can search and fetch YouTube audio."
+            .to_string()
+    })?;
+    let mut child = Command::new(&prefix[0])
+        .args(&prefix[1..])
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+    let err_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => text.push_str(&line),
+                }
+            }
+            text
+        })
+    });
+    let mut out_text = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        // yt-dlp progress updates are '\r'-separated (no newlines), so read
+        // raw chunks and split on both '\r' and '\n'.
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        let mut pending = String::new();
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    let mut start = 0;
+                    for (i, ch) in pending.char_indices() {
+                        if ch == '\r' || ch == '\n' {
+                            let seg = &pending[start..i];
+                            if !seg.trim().is_empty() {
+                                if let Some(rest) = seg.trim().strip_prefix("PROGRESS ") {
+                                    if let Ok(pct) = rest.trim().trim_end_matches('%').parse::<f32>() {
+                                        if let Some(tx) = progress {
+                                            let _ = tx.send((pct / 100.0).clamp(0.0, 1.0));
+                                        }
+                                    }
+                                }
+                                out_text.push_str(seg);
+                                out_text.push('\n');
+                            }
+                            start = i + ch.len_utf8();
+                        }
+                    }
+                    pending.drain(..start);
+                }
+            }
+        }
+        if !pending.trim().is_empty() {
+            out_text.push_str(&pending);
+        }
+    }
+    let status = child.wait().map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+    let err_text = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    if !status.success() {
+        let tail: String = err_text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("yt-dlp failed")
+            .chars()
+            .take(220)
+            .collect();
+        return Err(tail);
+    }
+    Ok(out_text)
 }
 
 pub fn valid_video_id(id: &str) -> bool {
@@ -171,26 +260,43 @@ fn cached_audio_file(dir: &Path, video_id: &str) -> Option<PathBuf> {
 /// cookies. `TAILVOICE_YTDLP_COOKIES` can point at an exported cookies.txt
 /// file for accounts that need it (age-restricted tracks, region locks, …).
 pub fn download_audio(dir: &Path, video_id: &str) -> Result<PathBuf, String> {
+    download_audio_progress(dir, video_id, None)
+}
+
+pub fn download_audio_progress(
+    dir: &Path,
+    video_id: &str,
+    progress: Option<&Sender<f32>>,
+) -> Result<PathBuf, String> {
     if !valid_video_id(video_id) {
         return Err("Invalid video id".into());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("Music cache unavailable: {e}"))?;
     if let Some(existing) = cached_audio_file(dir, video_id) {
-        return Ok(existing);
+        // A previously cached webm/opus file still needs transcoding (below).
+        if !needs_transcode(&existing) {
+            return Ok(existing);
+        }
+        return transcode_to_m4a(dir, video_id, &existing);
     }
-
+    if let Some(tx) = progress {
+        let _ = tx.send(0.0);
+    }
     let first = download_with(
         dir,
         video_id,
-        "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best",
+        "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio[ext=ogg]/bestaudio[ext=mp3]/bestaudio/best",
         None,
+        progress,
     );
     match first {
-        Ok(path) => Ok(path),
+        Ok(path) => finish_download(dir, video_id, path),
         Err(err) if looks_like_bot_check(&err) => {
             // mweb exposes progressive format 18 (muxed 360p); we only decode
             // its audio track, and it needs no ffmpeg merge step.
-            download_with(dir, video_id, "18/best", Some("mweb")).map_err(|fallback| {
+            download_with(dir, video_id, "18/best", Some("mweb"), progress)
+                .and_then(|path| finish_download(dir, video_id, path))
+                .map_err(|fallback| {
                 format!(
                     "{fallback} (YouTube asked us to sign in; set \
                      TAILVOICE_YTDLP_COOKIES=/path/to/cookies.txt if this keeps happening)"
@@ -209,11 +315,53 @@ fn looks_like_bot_check(err: &str) -> bool {
         || lower.contains("confirm you")
 }
 
+fn needs_transcode(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+        "webm" | "opus"
+    )
+}
+
+/// symphonia cannot decode webm/opus containers, so transcode those to m4a
+/// with ffmpeg (when present) instead of failing at decode time.
+fn finish_download(dir: &Path, video_id: &str, path: PathBuf) -> Result<PathBuf, String> {
+    if needs_transcode(&path) {
+        transcode_to_m4a(dir, video_id, &path)
+    } else {
+        Ok(path)
+    }
+}
+
+fn transcode_to_m4a(dir: &Path, video_id: &str, src: &Path) -> Result<PathBuf, String> {
+    let dest = dir.join(format!("{video_id}.m4a"));
+    let tmp = dir.join(format!("{video_id}.transcoding.m4a"));
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-i"])
+        .arg(src)
+        .args(["-vn", "-c:a", "aac", "-b:a", "160k"])
+        .arg(&tmp)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match status {
+        Ok(s) if s.success() && tmp.is_file() => {
+            let _ = std::fs::remove_file(src);
+            std::fs::rename(&tmp, &dest).map_err(|e| format!("Could not save transcoded audio: {e}"))?;
+            Ok(dest)
+        }
+        _ => Err(format!(
+            "Downloaded audio is {} (not decodable here); install ffmpeg so TailVoice can convert it to m4a",
+            src.extension().and_then(|e| e.to_str()).unwrap_or("?")
+        )),
+    }
+}
+
 fn download_with(
     dir: &Path,
     video_id: &str,
     format: &str,
     player_client: Option<&str>,
+    progress: Option<&Sender<f32>>,
 ) -> Result<PathBuf, String> {
     let outtmpl = dir.join(format!("{video_id}.%(ext)s"));
     let outtmpl = outtmpl.to_string_lossy().into_owned();
@@ -234,10 +382,12 @@ fn download_with(
             args.push(cookies);
         }
     }
+    args.push("--progress-template".into());
+    args.push("PROGRESS %(progress._percent_str)s".into());
     args.push("-o".into());
     args.push(outtmpl);
     args.push(url);
-    run_yt_dlp_owned(&args)?;
+    run_yt_dlp_streaming(&args, progress)?;
     cached_audio_file(dir, video_id)
         .ok_or_else(|| "yt-dlp finished but no audio file appeared".to_string())
 }

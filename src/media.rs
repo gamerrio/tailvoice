@@ -301,6 +301,45 @@ impl MediaLibrary {
             FileKind::Sticker => &self.stickers_dir,
             FileKind::ChatMedia => &self.media_dir,
         };
+        // Hosted-folder downloads arrive with a relative path as the label
+        // ("mods/foo/bar" + ext "zip"). Preserve the folder structure under
+        // the media dir, sanitizing every component (no "..", no roots).
+        if kind == FileKind::ChatMedia && (name.contains('/') || name.contains('\\')) {
+            let mut rel = PathBuf::new();
+            for part in name.split(['/', '\\']) {
+                let clean: String = part
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let clean = clean.trim().trim_matches('.');
+                if clean.is_empty() || clean == ".." {
+                    continue;
+                }
+                rel.push(clean);
+            }
+            if !rel.as_os_str().is_empty() {
+                let file_name = safe_file_name(
+                    rel.file_stem().and_then(|s| s.to_str()).unwrap_or("file"),
+                    ext,
+                );
+                rel.set_file_name(file_name);
+                let dest_dir = dir.join(rel.parent().unwrap_or(Path::new("")));
+                fs::create_dir_all(&dest_dir).map_err(|e| format!("Save file failed: {e}"))?;
+                let dest = unique_dest(&dest_dir, std::ffi::OsStr::new(rel.file_name().unwrap()));
+                if fs::rename(temp_path, &dest).is_err() {
+                    fs::copy(temp_path, &dest).map_err(|e| format!("Save file failed: {e}"))?;
+                    let _ = fs::remove_file(temp_path);
+                }
+                self.invalidate_inventory();
+                return Ok(dest);
+            }
+        }
         let file_name = safe_file_name(name, ext);
         let dest = unique_dest(dir, std::ffi::OsStr::new(&file_name));
         if fs::rename(temp_path, &dest).is_err() {

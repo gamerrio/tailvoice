@@ -91,6 +91,9 @@
         <button class="channel" data-action="tab" data-tab="music">
           <svg class="icon"><use href="#i-music"></use></svg><span>Music</span>
         </button>
+        <button class="channel" data-action="tab" data-tab="files">
+          <svg class="icon"><use href="#i-file"></use></svg><span>Files</span>
+        </button>
         <button class="channel" data-action="tab" data-tab="stickers">
           <svg class="icon"><use href="#i-sticker"></use></svg><span>Stickers</span>
         </button>
@@ -233,6 +236,7 @@
             <div class="music-now">
               <div class="music-title" id="music-title">Nothing playing</div>
               <div class="music-state muted" id="music-state">Search YouTube and press play — the whole squad listens together, queued by whoever picks the track.</div>
+              <div id="music-download-bar" class="music-download-bar hidden"><div id="music-download-fill" class="music-download-fill"></div><span id="music-download-label" class="music-download-label"></span></div>
             </div>
             <div class="music-controls">
               <button class="primary sm" id="music-toggle" data-action="music_toggle" title="Play / pause for everyone">
@@ -264,6 +268,26 @@
           <div id="music-note" class="hint"></div>
           <div id="music-queue" class="music-queue hidden"></div>
           <div id="music-results" class="music-results"></div>
+        </div>
+      </section>
+
+      <section id="view-files" class="view hidden">
+        <div class="view-inner">
+          <div class="card" style="margin-bottom:14px">
+            <div class="card-head"><h2>Host files for your squad</h2></div>
+            <p class="hint">Pick a file or a whole folder (game mods, saves, clips…). Connected peers see it here and can download it on demand — hosting doesn't upload anything until someone asks.</p>
+            <div class="row gap8" style="margin-top:10px">
+              <button class="primary sm" data-action="host_pick_file">Host a file…</button>
+              <button class="ghost sm" data-action="host_pick_folder">Host a folder…</button>
+              <button class="danger-ghost" data-action="host_clear">Stop hosting all</button>
+            </div>
+            <div id="files-mine" class="card-body" style="margin-top:10px"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>From your squad</h2></div>
+            <div id="files-peers" class="card-body"></div>
+            <p class="hint" style="margin-top:8px">Downloads arrive in chat and are saved under your media folder (folders keep their structure). Use “Save a copy…” on the chat entry to put a file anywhere else.</p>
+          </div>
         </div>
       </section>
 

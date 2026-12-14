@@ -161,6 +161,7 @@ enum UiEvent {
     /// through chat so the squad can download it.
     PickedHost { path: PathBuf },
     Notice { message: String },
+    HostPicked { path: PathBuf, is_dir: bool },
 }
 
 enum AudioCtl {
@@ -199,6 +200,11 @@ struct MusicTrackMeta {
     video_id: String,
     title: String,
     duration_ms: u64,
+}
+
+struct MusicProgressEvent {
+    video_id: String,
+    fraction: f32,
 }
 
 struct MusicDownloadDone {
@@ -271,6 +277,12 @@ pub struct AppCore {
     music_search_rx: Receiver<Result<Vec<YtSearchResult>, String>>,
     music_download_tx: Sender<MusicDownloadDone>,
     music_download_rx: Receiver<MusicDownloadDone>,
+    music_progress_tx: Sender<MusicProgressEvent>,
+    music_progress_rx: Receiver<MusicProgressEvent>,
+    music_download_progress: HashMap<String, f32>,
+    music_error: Option<String>,
+    /// Files we host for peers to download on request (Files tab).
+    hosted_files: Vec<crate::net::HostedFileEntry>,
     music_results: Vec<YtSearchResult>,
     music_searching: bool,
     music_yt_dlp: bool,
@@ -386,6 +398,7 @@ pub struct MusicTrackView {
     pub playing: bool,
     pub loaded: bool,
     pub downloading: bool,
+    pub download_progress: Option<f32>,
     pub position_ms: u64,
     pub duration_ms: u64,
 }
@@ -406,6 +419,7 @@ pub struct MusicView {
     pub queue: Vec<MusicQueueView>,
     pub searching: bool,
     pub yt_dlp_available: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -429,6 +443,26 @@ pub struct ScreenView {
 }
 
 #[derive(Serialize, Clone)]
+pub struct HostedView {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct PeerFilesView {
+    pub name: String,
+    pub addr: String,
+    pub files: Vec<HostedView>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct FilesView {
+    pub mine: Vec<HostedView>,
+    pub peers: Vec<PeerFilesView>,
+}
+
+#[derive(Serialize, Clone)]
 pub struct Snapshot {
     pub config: AppConfig,
     pub active_group: usize,
@@ -443,6 +477,7 @@ pub struct Snapshot {
     pub chats: Option<Vec<ChatEntry>>,
     pub music: MusicView,
     pub screen: ScreenView,
+    pub files: FilesView,
 }
 
 impl AppCore {
@@ -476,6 +511,8 @@ impl AppCore {
         music_search_rx: Receiver<Result<Vec<YtSearchResult>, String>>,
         music_download_tx: Sender<MusicDownloadDone>,
         music_download_rx: Receiver<MusicDownloadDone>,
+        music_progress_tx: Sender<MusicProgressEvent>,
+        music_progress_rx: Receiver<MusicProgressEvent>,
     ) -> Self {
         let chat_store = ChatStore::new(paths.chat_dir.clone());
         let group_name = config
@@ -540,6 +577,11 @@ impl AppCore {
             music_search_rx,
             music_download_tx,
             music_download_rx,
+            music_progress_tx,
+            music_progress_rx,
+            music_download_progress: HashMap::new(),
+            music_error: None,
+            hosted_files: Vec::new(),
             music_results: Vec::new(),
             music_searching: false,
             music_yt_dlp: crate::music::yt_dlp_available(),
@@ -883,6 +925,9 @@ impl AppCore {
             }
         }
 
+        while let Ok(ev) = self.music_progress_rx.try_recv() {
+            self.music_download_progress.insert(ev.video_id, ev.fraction);
+        }
         while let Ok(done) = self.music_download_rx.try_recv() {
             self.handle_music_downloaded(done);
         }
@@ -906,6 +951,7 @@ impl AppCore {
                 UiEvent::Picked { kind, path } => self.handle_picked(kind, path),
                 UiEvent::PickedHost { path } => self.host_local_file(path),
                 UiEvent::Notice { message } => self.notify(message),
+                UiEvent::HostPicked { path, is_dir } => self.host_pick_path(&path, is_dir),
             }
         }
 
@@ -979,14 +1025,28 @@ impl AppCore {
             return;
         }
         self.music_inflight.insert(video_id.to_string());
+        self.music_download_progress.insert(video_id.to_string(), 0.0);
         let dir = self.paths.music_dir.clone();
         let tx = self.music_download_tx.clone();
+        let progress_tx = self.music_progress_tx.clone();
         let video_id = video_id.to_string();
         let title = title.to_string();
         std::thread::Builder::new()
             .name("music-download".into())
             .spawn(move || {
-                let result = crate::music::download_audio(&dir, &video_id);
+                // Adapt the downloader's f32 progress channel into app events.
+                let (ptx, prx) = crossbeam_channel::bounded::<f32>(64);
+                let fwd_id = video_id.clone();
+                let fwd_tx = progress_tx.clone();
+                std::thread::spawn(move || {
+                    for fraction in prx.iter() {
+                        let _ = fwd_tx.send(MusicProgressEvent {
+                            video_id: fwd_id.clone(),
+                            fraction,
+                        });
+                    }
+                });
+                let result = crate::music::download_audio_progress(&dir, &video_id, Some(&ptx));
                 let _ = tx.send(MusicDownloadDone {
                     video_id,
                     title,
@@ -1038,6 +1098,7 @@ impl AppCore {
     }
 
     fn music_start_track(&mut self, video_id: String, title: String, duration_ms: u64) {
+        self.music_error = None;
         self.music_track = Some(MusicTrackMeta {
             video_id: video_id.clone(),
             title: title.clone(),
@@ -1277,9 +1338,11 @@ impl AppCore {
 
     fn handle_music_downloaded(&mut self, done: MusicDownloadDone) {
         self.music_inflight.remove(&done.video_id);
+        self.music_download_progress.remove(&done.video_id);
         let path = match done.result {
             Ok(p) => p,
             Err(e) => {
+                self.music_error = Some(format!("Music download failed: {e}"));
                 self.notify(format!("Music download failed: {e}"));
                 if self
                     .music_pending_remote
@@ -1425,6 +1488,98 @@ impl AppCore {
 
     /// Let the user pick where to save a received file (native save dialog),
     /// then copy the already-downloaded file there.
+    fn apply_hosted_files(&mut self) {
+        let _ = self.net.cmd_tx.send(NetCommand::SetHostedFiles(self.hosted_files.clone()));
+        let total: u64 = self.hosted_files.iter().map(|f| f.size).sum();
+        if self.hosted_files.is_empty() {
+            self.notify("Stopped hosting files");
+        } else {
+            self.notify(format!(
+                "Hosting {} file{} ({}) for peers to download",
+                self.hosted_files.len(),
+                if self.hosted_files.len() == 1 { "" } else { "s" },
+                format_size(total)
+            ));
+        }
+    }
+
+    /// Collect every regular file under a picked file/folder for hosting.
+    /// Relative names keep the picked folder as their top component.
+    fn host_pick_path(&mut self, root: &Path, is_dir: bool) {
+        let mut found: Vec<crate::net::HostedFileEntry> = Vec::new();
+        let mut skipped = 0usize;
+        let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+        while let Some(p) = stack.pop() {
+            if p.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&p) {
+                    let mut items: Vec<PathBuf> =
+                        entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+                    items.sort();
+                    stack.extend(items.into_iter().rev());
+                }
+            } else if p.is_file() {
+                let rel_path = if is_dir {
+                    let parent = root.parent().unwrap_or(Path::new(""));
+                    p.strip_prefix(parent).unwrap_or(&p).to_path_buf()
+                } else {
+                    PathBuf::from(p.file_name().unwrap_or_default())
+                };
+                let rel = rel_path
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                // The wire label caps at ~150 chars; skip deeper/longer paths.
+                if rel.is_empty() || rel.len() > 150 {
+                    skipped += 1;
+                    continue;
+                }
+                if let Ok(meta) = std::fs::metadata(&p) {
+                    found.push(crate::net::HostedFileEntry {
+                        name: rel,
+                        path: p.clone(),
+                        size: meta.len(),
+                    });
+                }
+            }
+            if found.len() >= 5000 {
+                break;
+            }
+        }
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        found.dedup_by(|a, b| a.name == b.name);
+        let had = self.hosted_files.len();
+        for entry in found {
+            if !self.hosted_files.iter().any(|f| f.name == entry.name) {
+                self.hosted_files.push(entry);
+            }
+        }
+        self.hosted_files.sort_by(|a, b| a.name.cmp(&b.name));
+        let added = self.hosted_files.len() - had;
+        self.apply_hosted_files();
+        if added == 0 {
+            self.notify("No new files to host (already hosted, or none found)");
+        }
+        if skipped > 0 {
+            self.notify(format!("Skipped {skipped} file(s) with over-long paths"));
+        }
+    }
+
+    fn spawn_host_picker(&self, is_dir: bool) {
+        let tx = self.ui_tx.clone();
+        std::thread::Builder::new()
+            .name("tailvoice-host-dialog".into())
+            .spawn(move || {
+                let dialog = rfd::FileDialog::new()
+                    .set_title(if is_dir { "Host a folder" } else { "Host a file" });
+                let picked = if is_dir { dialog.pick_folder() } else { dialog.pick_file() };
+                if let Some(path) = picked {
+                    let _ = tx.send(UiEvent::HostPicked { path, is_dir });
+                }
+            })
+            .ok();
+    }
+
     fn spawn_save_file_dialog(&self, src: PathBuf) {
         let tx = self.ui_tx.clone();
         std::thread::Builder::new()
@@ -1633,6 +1788,11 @@ impl AppCore {
                 playing: msnap.playing,
                 loaded: msnap.loaded && msnap.video_id == m.video_id,
                 downloading: self.music_inflight.contains(&m.video_id),
+                download_progress: if self.music_inflight.contains(&m.video_id) {
+                    self.music_download_progress.get(&m.video_id).copied()
+                } else {
+                    None
+                },
                 position_ms: if msnap.video_id == m.video_id {
                     msnap.position_ms
                 } else {
@@ -1656,6 +1816,7 @@ impl AppCore {
                 .collect(),
             searching: self.music_searching,
             yt_dlp_available: self.music_yt_dlp,
+            error: self.music_error.clone(),
             queue: self
                 .music_queue
                 .iter()
@@ -1760,6 +1921,35 @@ impl AppCore {
             chats: include_chats.then(|| self.chats.clone()),
             music,
             screen,
+            files: FilesView {
+                mine: self
+                    .hosted_files
+                    .iter()
+                    .map(|f| HostedView {
+                        name: f.name.clone(),
+                        path: f.path.to_string_lossy().into_owned(),
+                        size: f.size,
+                    })
+                    .collect(),
+                peers: self
+                    .peers()
+                    .into_iter()
+                    .filter(|p| p.connected && !p.hosted.is_empty())
+                    .map(|p| PeerFilesView {
+                        name: p.name.clone(),
+                        addr: p.addr.to_string(),
+                        files: p
+                            .hosted
+                            .iter()
+                            .map(|(name, size)| HostedView {
+                                name: name.clone(),
+                                path: String::new(),
+                                size: *size,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            },
         }
     }
 
@@ -1919,6 +2109,28 @@ impl AppCore {
             "stop_sounds" => {
                 self.audio.stop_all_sounds();
                 self.notify("Stopped all soundboard clips");
+            }
+            "host_pick_file" => self.spawn_host_picker(false),
+            "host_pick_folder" => self.spawn_host_picker(true),
+            "host_remove" => {
+                let name = s("name")?;
+                let prefix = format!("{}/", name.trim_end_matches('/'));
+                let before = self.hosted_files.len();
+                self.hosted_files.retain(|f| f.name != name && !f.name.starts_with(&prefix));
+                if self.hosted_files.len() == before {
+                    return Err("That file is not hosted".into());
+                }
+                self.apply_hosted_files();
+            }
+            "host_clear" => {
+                self.hosted_files.clear();
+                self.apply_hosted_files();
+            }
+            "download_hosted" => {
+                let peer = addr("addr")?;
+                let name = s("name")?;
+                let _ = self.net.cmd_tx.send(NetCommand::RequestHostedFile { addr: peer, name: name.clone() });
+                self.notify(format!("Downloading {name} \u{2026} it will appear in chat when it arrives"));
             }
             "pick_files" => {
                 let kind = file_kind_from_str(&s("kind")?).ok_or("unknown file kind")?;
@@ -2561,6 +2773,8 @@ impl AppCore {
             crossbeam_channel::unbounded::<Result<Vec<YtSearchResult>, String>>();
         let (music_download_tx, music_download_rx) =
             crossbeam_channel::unbounded::<MusicDownloadDone>();
+        let (music_progress_tx, music_progress_rx) =
+            crossbeam_channel::unbounded::<MusicProgressEvent>();
         let frame_store = new_frame_store();
         spawn_screen_decoder(screen_frame_rx, Arc::clone(&frame_store));
 
@@ -2633,6 +2847,8 @@ impl AppCore {
             music_search_rx,
             music_download_tx,
             music_download_rx,
+            music_progress_tx,
+            music_progress_rx,
         )
     }
 }

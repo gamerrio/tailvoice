@@ -27,6 +27,17 @@ pub struct PeerInfo {
     pub screen_video: bool,
     pub screen_width: u16,
     pub screen_height: u16,
+    /// Files this peer hosts in the Files tab: (relative name, size).
+    pub hosted: Vec<(String, u64)>,
+}
+
+/// One file we host for peers to download (Files tab).
+#[derive(Clone, Debug)]
+pub struct HostedFileEntry {
+    /// Relative path shown to peers, '/'-separated (e.g. "mods/foo/bar.zip").
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
 }
 
 pub struct AutoSync {
@@ -94,6 +105,10 @@ pub enum NetCommand {
         height: u16,
         keyframe: bool,
     },
+    /// Replace the set of files we host for peers (Files tab) and advertise it.
+    SetHostedFiles(Vec<HostedFileEntry>),
+    /// Ask one peer to send us one of its hosted files.
+    RequestHostedFile { addr: SocketAddr, name: String },
     /// Broadcast a group-music transport command.
     SendMusicControl {
         seq: u64,
@@ -344,6 +359,19 @@ fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     file.write_all(buf)
 }
 
+/// Split a hosted relative path into (label-without-ext, ext) for the
+/// FileAnnounce wire format, keeping folder components in the label.
+fn split_label_ext(rel: &str) -> (String, String) {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    match base.rfind('.') {
+        Some(dot) if dot > 0 && dot < base.len() - 1 => {
+            let stem_end = rel.len() - (base.len() - dot);
+            (rel[..stem_end].to_string(), base[dot + 1..].to_string())
+        }
+        _ => (rel.to_string(), String::new()),
+    }
+}
+
 fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
     use std::io::Read;
     let mut file = File::open(path)?;
@@ -465,6 +493,9 @@ pub fn start_network(
                 my_screen_width: 0,
                 my_screen_height: 0,
                 peers_snapshot: snapshot_clone,
+                my_hosted: Vec::new(),
+                peer_hosted: HashMap::new(),
+                peer_hosted_partial: HashMap::new(),
                 auto_sync,
                 outbound_files: HashMap::new(),
                 inbound_files: HashMap::new(),
@@ -512,6 +543,9 @@ struct Mesh {
     my_screen_width: u16,
     my_screen_height: u16,
     peers_snapshot: Arc<Mutex<Vec<PeerInfo>>>,
+    my_hosted: Vec<HostedFileEntry>,
+    peer_hosted: HashMap<SocketAddr, Vec<(String, u64)>>,
+    peer_hosted_partial: HashMap<SocketAddr, Vec<(String, u64)>>,
     auto_sync: Arc<AutoSync>,
     outbound_files: HashMap<[u8; 32], OutboundFileJob>,
     inbound_files: HashMap<([u8; 32], SocketAddr), InboundFileJob>,
@@ -829,6 +863,22 @@ impl Mesh {
                     }
                 }
             }
+            NetCommand::SetHostedFiles(files) => {
+                self.my_hosted = files;
+                let targets: Vec<SocketAddr> = self
+                    .peers
+                    .values()
+                    .filter(|p| p.connected)
+                    .map(|p| p.addr)
+                    .collect();
+                for addr in targets {
+                    self.send_hosted_advert(addr);
+                }
+            }
+            NetCommand::RequestHostedFile { addr, name } => {
+                let pkt = Packet::HostDownloadRequest { name }.encode();
+                let _ = self.socket.send_to(&pkt, addr);
+            }
             NetCommand::SendMusicControl {
                 seq,
                 action,
@@ -854,6 +904,28 @@ impl Mesh {
                     }
                 }
             }
+        }
+    }
+
+    /// Send our hosted-file catalog to one peer, batched (100/packet).
+    fn send_hosted_advert(&self, addr: SocketAddr) {
+        let files: Vec<(String, u64)> =
+            self.my_hosted.iter().map(|f| (f.name.clone(), f.size)).collect();
+        if files.is_empty() {
+            let pkt = Packet::HostedFiles { files: Vec::new(), complete: true }.encode();
+            let _ = self.socket.send_to(&pkt, addr);
+            return;
+        }
+        let mut start = 0;
+        while start < files.len() {
+            let end = (start + 100).min(files.len());
+            let pkt = Packet::HostedFiles {
+                files: files[start..end].to_vec(),
+                complete: end == files.len(),
+            }
+            .encode();
+            let _ = self.socket.send_to(&pkt, addr);
+            start = end;
         }
     }
 
@@ -1218,6 +1290,47 @@ impl Mesh {
                 self.handle_screen_fragment(
                     src, frame_id, chunk_idx, total_chunks, keyframe, width, height, data,
                 );
+            }
+            Packet::HostedFiles { files, complete } => {
+                if let Some(rec) = self.peers.get_mut(&src) {
+                    rec.connected = true;
+                    rec.last_seen = Some(now);
+                }
+                if complete && files.is_empty() && !self.peer_hosted_partial.contains_key(&src) {
+                    self.peer_hosted.insert(src, Vec::new());
+                } else {
+                    let buf = self.peer_hosted_partial.entry(src).or_default();
+                    buf.extend(files);
+                    if complete {
+                        let full = self.peer_hosted_partial.remove(&src).unwrap_or_default();
+                        self.peer_hosted.insert(src, full);
+                    }
+                }
+            }
+            Packet::HostDownloadRequest { name } => {
+                if let Some(entry) = self.my_hosted.iter().find(|f| f.name == name).cloned() {
+                    let path = entry.path.clone();
+                    let (label, ext) = split_label_ext(&entry.name);
+                    let tx = self.prepared_tx.clone();
+                    std::thread::Builder::new()
+                        .name("hosted-file-hasher".into())
+                        .spawn(move || {
+                            let Ok(meta) = std::fs::metadata(&path) else { return };
+                            if !meta.is_file() { return; }
+                            let Ok(hash) = hash_file(&path) else { return };
+                            let _ = tx.send(PreparedFile {
+                                hash,
+                                kind: FileKind::ChatMedia,
+                                label,
+                                ext,
+                                source: PreparedSource::Path(path),
+                                len: meta.len(),
+                                targets: vec![src],
+                                announce: true,
+                            });
+                        })
+                        .ok();
+                }
             }
             Packet::MusicControl {
                 seq,
@@ -1840,6 +1953,7 @@ impl Mesh {
         }
         for addr in newly_connected {
             self.send_inventory(addr);
+            self.send_hosted_advert(addr);
             if let Some(rec) = self.peers.get_mut(&addr) {
                 rec.inventory_sent = true;
             }
@@ -1869,6 +1983,11 @@ impl Mesh {
                 screen_video: p.screen_video,
                 screen_width: p.screen_width,
                 screen_height: p.screen_height,
+                hosted: if p.connected {
+                    self.peer_hosted.get(&p.addr).cloned().unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
             })
             .collect();
         list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
