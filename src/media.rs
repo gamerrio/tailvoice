@@ -708,8 +708,17 @@ fn decode_audio_to_48k_mono(path: &Path) -> Result<Vec<f32>, String> {
         .map_err(|e| format!("Unsupported audio format: {e}"))?;
 
     let mut format = probed.format;
+    // Pick a real *audio* track: muxed MP4s (e.g. YouTube format 18) list
+    // the H.264 video track first, and `default_track()` may return it —
+    // building an audio decoder for it fails with "Audio codec error".
+    // Audio tracks carry a sample rate + channel layout; video tracks don't.
     let track = format
-        .default_track()
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.sample_rate.is_some() && t.codec_params.channels.is_some())
+        .or_else(|| format.tracks().iter().find(|t| t.codec_params.sample_rate.is_some()))
+        .cloned()
+        .or_else(|| format.default_track().cloned())
         .ok_or_else(|| "No audio track found".to_string())?;
     let track_id = track.id;
     let src_rate = track.codec_params.sample_rate.unwrap_or(TARGET_SAMPLE_RATE);
@@ -883,6 +892,32 @@ mod tests {
         let fetched = lib.get_by_hash(&hash, "gg2").unwrap();
         assert_eq!(fetched.label, "gg2");
         assert_eq!(fetched.hash, hash);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muxed_mp4_decodes_audio_track_not_video() {
+        // Regression: muxed MP4s (YouTube format 18) carry a video track;
+        // decoding must select the audio track, not fail with a codec error.
+        // Skips when ffmpeg is unavailable.
+        let dir = std::env::temp_dir().join(format!("tailvoice_muxed_mp4_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mp4 = dir.join("clip.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-y", "-f", "lavfi", "-i", "testsrc=duration=0.6:size=64x64:rate=5", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.6", "-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-c:a", "aac", "-shortest"])
+            .arg(&mp4)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let ok = matches!(status, Ok(s) if s.success()) && mp4.is_file();
+        if !ok {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(fs::metadata(&mp4).unwrap().len() > 1000, "ffmpeg fixture too small");
+        let pcm = decode_audio_to_48k_mono(&mp4).expect("muxed mp4 audio should decode");
+        assert!(pcm.len() > 4800, "expected ~0.6s of audio, got {} samples", pcm.len());
         let _ = fs::remove_dir_all(&dir);
     }
 }

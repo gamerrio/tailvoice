@@ -218,6 +218,22 @@ select.text-input {
   content: ""; position: absolute; left: -9px; top: 50%; transform: translateY(-50%);
   width: 3px; height: 22px; border-radius: 2px; background: var(--primary);
 }
+.group-unread {
+  position: absolute; top: -5px; right: -5px; min-width: 18px; height: 18px;
+  padding: 0 5px; border-radius: 9px; background: var(--danger); color: #fff;
+  font-size: 10px; font-weight: 700; line-height: 18px; text-align: center;
+  border: 2px solid var(--bg-rail, #141418); box-sizing: content-box;
+}
+.chat-jump {
+  position: absolute; right: 22px; bottom: 88px; z-index: 30;
+  display: flex; align-items: center; gap: 5px;
+  padding: 7px 13px 7px 9px; border-radius: 999px;
+  background: var(--primary); color: #fff; border: none; cursor: pointer;
+  font-size: 12px; font-weight: 700; box-shadow: 0 6px 18px rgb(0 0 0 / 45%);
+}
+.chat-jump:hover { filter: brightness(1.12); }
+.chat-jump-icon { transform: rotate(90deg); width: 14px; height: 14px; }
+.chat-jump.hidden { display: none; }
 .rail-spacer { flex: 1; min-height: 8px; }
 
 .sidebar {

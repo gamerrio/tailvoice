@@ -1058,11 +1058,27 @@ impl AppCore {
             .expect("spawn music-download");
     }
 
+    /// Decode music audio, rescuing codec failures ("Audio codec error")
+    /// by transcoding with ffmpeg once and retrying — ffmpeg decodes
+    /// containers/codecs symphonia may not (webm/opus, odd muxed MP4s).
+    fn load_music_pcm(&self, path: &Path) -> Result<Arc<Vec<f32>>, String> {
+        match self.media.load_sound_pcm(path) {
+            Ok(pcm) => Ok(pcm),
+            Err(first) => {
+                let fallback = crate::music::transcode_audio_fallback(path)
+                    .map_err(|e| format!("{first} (ffmpeg fallback also failed: {e})"))?;
+                self.media
+                    .load_sound_pcm(&fallback)
+                    .map_err(|e| format!("{first}; transcoded retry also failed: {e}"))
+            }
+        }
+    }
+
     /// Decode a local audio file (a hosted track) and hand it to the mixer.
     /// The duration comes from the decoded PCM, so peers can show a seek bar
     /// even when the host didn't know the length up front.
     fn music_load_local_file(&mut self, video_id: &str, title: &str, path: &Path) {
-        let pcm = match self.media.load_sound_pcm(path) {
+        let pcm = match self.load_music_pcm(path) {
             Ok(pcm) => pcm,
             Err(e) => {
                 self.notify(format!("Could not play \"{title}\": {e}"));
@@ -1355,9 +1371,10 @@ impl AppCore {
                 return;
             }
         };
-        let pcm = match self.media.load_sound_pcm(&path) {
+        let pcm = match self.load_music_pcm(&path) {
             Ok(p) => p,
             Err(e) => {
+                self.music_error = Some(format!("Music decode failed: {e}"));
                 self.notify(format!("Music decode failed: {e}"));
                 return;
             }

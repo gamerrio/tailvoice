@@ -62,6 +62,10 @@
     group: -1,
     tab: "chat",
     unread: 0,
+    unreadByGroup: {},
+    belowCount: 0,
+    chatAtBottom: true,
+    jumpBottom: false,
     drawerOpen: false,
     settingsSig: "",
     quickSig: "",
@@ -385,7 +389,13 @@
       S.group = snapshot.active_group;
       S.chatRev = -1;
       S.chatSig = "";
-      S.unread = 0;
+      S.belowCount = 0;
+      S.chatAtBottom = true;
+      if (S.tab === "chat") {
+        clearGroupUnread(snapshot.active_group);
+        S.jumpBottom = true;
+      }
+      S.railSig = "";
     }
 
     if (Array.isArray(snapshot.chats)) {
@@ -397,7 +407,13 @@
         if (S.chatRev !== -1 && messages.length) {
           notifyIncoming(messages[messages.length - 1], messages.length);
         }
-        if (S.chatRev !== -1 && S.tab !== "chat") S.unread += fresh.length;
+        const reading = S.tab === "chat" && S.chatAtBottom;
+        if (S.chatRev !== -1 && !reading && messages.length) {
+          const gi = snapshot.active_group;
+          S.unreadByGroup[gi] = (S.unreadByGroup[gi] || 0) + messages.length;
+          if (S.tab === "chat") S.belowCount += messages.length;
+        }
+        if (reading) S.belowCount = 0;
         S.chatRev = snapshot.chat_revision;
       }
       S.chat = snapshot.chats;
@@ -419,24 +435,57 @@
     renderDropState();
   }
 
+  function unreadTotal() {
+    return Object.values(S.unreadByGroup).reduce((a, b) => a + b, 0);
+  }
+  function clearGroupUnread(idx) {
+    if (idx == null || idx < 0) return;
+    if (S.unreadByGroup[idx]) delete S.unreadByGroup[idx];
+  }
+  function activeGroupIdx() {
+    return S.snap && typeof S.snap.active_group === "number" ? S.snap.active_group : S.group;
+  }
+  function updateChatJump() {
+    const btn = $("chat-jump");
+    if (!btn) return;
+    const show = S.tab === "chat" && !S.chatAtBottom;
+    btn.classList.toggle("hidden", !show);
+    if (show) {
+      const label = $("chat-jump-label");
+      if (label) label.textContent = S.belowCount > 0 ? `${S.belowCount > 99 ? "99+" : S.belowCount} new` : "Latest";
+    }
+  }
+  function jumpToLatest() {
+    const el = $("chat-scroll");
+    S.jumpBottom = true;
+    S.chatAtBottom = true;
+    S.belowCount = 0;
+    clearGroupUnread(activeGroupIdx());
+    S.railSig = "";
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    updateChatJump();
+    renderRail();
+  }
+
   function renderRail() {
     const snap = S.snap;
     if (!snap) return;
     const groups = snap.config.groups || [];
-    const sig = JSON.stringify([groups.map((g) => [g.name, g.badge]), snap.active_group]);
+    const sig = JSON.stringify([groups.map((g) => [g.name, g.badge]), snap.active_group, S.unreadByGroup]);
     if (sig !== S.railSig) {
       S.railSig = sig;
       setHTML(
         "group-badges",
         groups
-          .map(
-            (g, idx) => `
+          .map((g, idx) => {
+            const count = S.unreadByGroup[idx] || 0;
+            return `
         <button class="group-badge${idx === snap.active_group ? " active" : ""}"
           data-action="select_group" data-index="${idx}"
-          title="${esc(g.name)}" aria-label="${esc(g.name)}">${esc(
+          title="${esc(g.name)}${count ? ` — ${count} unread message${count === 1 ? "" : "s"}` : ""}" aria-label="${esc(g.name)}">${esc(
               g.badge || avatar(g.name)
-            )}</button>`
-          )
+            )}${count ? `<span class="group-unread">${count > 99 ? "99+" : count}</span>` : ""}</button>`;
+          })
           .join("")
       );
     }
@@ -456,9 +505,10 @@
     });
     const badge = $("unread-badge");
     if (badge) {
-      const text = S.unread > 99 ? "99+" : String(S.unread);
+      const total = unreadTotal();
+      const text = total > 99 ? "99+" : String(total);
       if (badge.textContent !== text) badge.textContent = text;
-      const hidden = S.unread === 0;
+      const hidden = total === 0;
       if (badge.classList.contains("hidden") !== hidden) {
         badge.classList.toggle("hidden", hidden);
       }
@@ -793,7 +843,12 @@
 
     const scroll = $("chat-scroll");
     const nearBottom =
-      !scroll || scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 48;
+      S.jumpBottom || !scroll || scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 48;
+    if (S.jumpBottom) {
+      S.jumpBottom = false;
+      S.chatAtBottom = true;
+      S.belowCount = 0;
+    }
 
     let html = "";
     if (!S.chat.length) {
@@ -819,7 +874,11 @@
       html = S.chat.map((entry, i) => chatEntryHTML(entry, S.chat[i - 1])).join("");
     }
     setHTML("chat-list", html);
-    if (nearBottom && scroll) scroll.scrollTop = scroll.scrollHeight;
+    if (nearBottom && scroll) {
+      scroll.scrollTop = scroll.scrollHeight;
+      S.chatAtBottom = true;
+    }
+    updateChatJump();
   }
 
 
@@ -1787,9 +1846,12 @@
     if (!TAB_META[tab]) return;
     S.tab = tab;
     if (tab === "chat") {
-      S.unread = 0;
+      if (S.chatAtBottom) clearGroupUnread(activeGroupIdx());
       S.chatSig = "";
       renderChat();
+      updateChatJump();
+      S.railSig = "";
+      renderRail();
     }
     document.querySelectorAll(".view").forEach((el) => {
       el.classList.toggle("hidden", el.id !== `view-${tab}`);
@@ -2261,7 +2323,14 @@
         sendQuick();
         break;
       case "send_chat":
+        S.jumpBottom = true;
+        S.chatAtBottom = true;
+        S.belowCount = 0;
+        clearGroupUnread(activeGroupIdx());
         sendChat();
+        break;
+      case "chat_jump":
+        jumpToLatest();
         break;
       case "toggle_sticker_drawer":
         S.drawerOpen = !S.drawerOpen;
@@ -2551,6 +2620,30 @@
       }
     }
   });
+
+  const chatScrollEl = $("chat-scroll");
+  if (chatScrollEl) {
+    chatScrollEl.addEventListener(
+      "scroll",
+      () => {
+        const atBottom =
+          chatScrollEl.scrollTop + chatScrollEl.clientHeight >= chatScrollEl.scrollHeight - 48;
+        if (atBottom === S.chatAtBottom && !S.belowCount) {
+          updateChatJump();
+          return;
+        }
+        S.chatAtBottom = atBottom;
+        if (atBottom && S.tab === "chat") {
+          S.belowCount = 0;
+          clearGroupUnread(activeGroupIdx());
+          S.railSig = "";
+          renderRail();
+        }
+        updateChatJump();
+      },
+      { passive: true }
+    );
+  }
 
   const seekEl = $("music-seek");
   if (seekEl) {

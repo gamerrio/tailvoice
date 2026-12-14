@@ -334,7 +334,24 @@ fn finish_download(dir: &Path, video_id: &str, path: PathBuf) -> Result<PathBuf,
 
 fn transcode_to_m4a(dir: &Path, video_id: &str, src: &Path) -> Result<PathBuf, String> {
     let dest = dir.join(format!("{video_id}.m4a"));
-    let tmp = dir.join(format!("{video_id}.transcoding.m4a"));
+    transcode_to_m4a_at(src, &dest)?;
+    let _ = std::fs::remove_file(src);
+    Ok(dest)
+}
+
+/// Last-resort decode rescue: transcode any audio file ffmpeg can read to
+/// m4a next to the original (kept separate so the cache name is stable).
+/// Used when symphonia fails on a downloaded/hosted file ("Audio codec
+/// error") — ffmpeg's decoder set is far broader.
+pub(crate) fn transcode_audio_fallback(src: &Path) -> Result<PathBuf, String> {
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
+    let dir = src.parent().unwrap_or(Path::new("."));
+    let dest = dir.join(format!("{stem}.fallback.m4a"));
+    transcode_to_m4a_at(src, &dest)
+}
+
+fn transcode_to_m4a_at(src: &Path, dest: &Path) -> Result<PathBuf, String> {
+    let tmp = dest.with_extension("transcoding.m4a");
     let status = Command::new("ffmpeg")
         .args(["-y", "-i"])
         .arg(src)
@@ -345,9 +362,8 @@ fn transcode_to_m4a(dir: &Path, video_id: &str, src: &Path) -> Result<PathBuf, S
         .status();
     match status {
         Ok(s) if s.success() && tmp.is_file() => {
-            let _ = std::fs::remove_file(src);
-            std::fs::rename(&tmp, &dest).map_err(|e| format!("Could not save transcoded audio: {e}"))?;
-            Ok(dest)
+            std::fs::rename(&tmp, dest).map_err(|e| format!("Could not save transcoded audio: {e}"))?;
+            Ok(dest.to_path_buf())
         }
         _ => Err(format!(
             "Downloaded audio is {} (not decodable here); install ffmpeg so TailVoice can convert it to m4a",
