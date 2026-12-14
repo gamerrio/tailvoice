@@ -35,6 +35,25 @@
     ["BottomRight", "Bottom Right"],
     ["BottomLeft", "Bottom Left"],
   ];
+  const SCREEN_PRESETS = [
+    ["480p30", "480p · 30 fps", 854, 30, 1200],
+    ["720p30", "720p · 30 fps (recommended)", 1280, 30, 2500],
+    ["720p60", "720p · 60 fps", 1280, 60, 4000],
+    ["1080p30", "1080p · 30 fps", 1920, 30, 4500],
+    ["1080p60", "1080p · 60 fps", 1920, 60, 7000],
+    ["1440p60", "1440p · 60 fps", 2560, 60, 12000],
+  ];
+  const screenPresetId = (cfg) => {
+    const match = SCREEN_PRESETS.find(
+      (p) => p[2] === Number(cfg.screen_max_width) && p[3] === Number(cfg.screen_fps)
+    );
+    return match ? match[0] : "720p30";
+  };
+  const screenPresetOptions = (current) =>
+    SCREEN_PRESETS.map(
+      ([id, label]) =>
+        `<option value="${id}"${id === current ? " selected" : ""}>${esc(label)}</option>`
+    ).join("");
 
   const S = {
     snap: null,
@@ -47,8 +66,6 @@
     settingsSig: "",
     quickSig: "",
     soundSig: "",
-    musicSig: "",
-    debounceTimers: {},
     stickerSig: "",
     drawerSig: "",
     rosterSig: "",
@@ -64,21 +81,28 @@
     squadAvatar: "",
     muteOverride: null,
     deafenOverride: null,
+    screenJpeg: new Map(),
+    theaterKey: "",
+    screenDigest: "",
+    musicSig: "",
+    musicQueueSig: "",
+    seekDrag: false,
+    pickerSig: "",
+    localToast: null,
   };
 
-  /* Debounce rapid slider input (live volume), firing once typing/dragging settles. */
-  function debounceCmd(key, ms, fn) {
-    if (S.debounceTimers[key]) window.clearTimeout(S.debounceTimers[key]);
-    S.debounceTimers[key] = window.setTimeout(() => {
-      delete S.debounceTimers[key];
-      fn();
-    }, ms);
+  function flashToast(message, ms = 5000) {
+    if (!message) return;
+    S.localToast = { message: String(message), until: Date.now() + ms };
+    renderToast();
   }
 
   function cmd(name, args) {
     if (!invoke) return Promise.resolve();
     return invoke("tv_cmd", { name, args: args || {} }).catch((err) => {
       console.warn("command failed", name, err);
+      const message = String((err && err.message) || err || "").replace(/^Error:\s*/i, "");
+      flashToast(message || `Command failed: ${name}`);
     });
   }
 
@@ -238,9 +262,8 @@
 
   /* Emoji are sent as plain Unicode text (works over the wire and in stored
      history) and rendered here as Twemoji images from the local
-     `ui/twemoji/` folder (see scripts/fetch-twemoji.sh). No CDN requests:
-     if the bundled SVGs are absent or fail to load, the native emoji glyph
-     is shown instead, so chat never breaks. */
+     `ui/twemoji/` folder. No CDN requests: if the bundled SVGs are absent
+     or fail to load, the native emoji glyph is shown instead. */
   const TWEMOJI_BASE = "twemoji/";
   let twemojiState = "unknown"; // "unknown" | "ok" | "off"
   fetch(`${TWEMOJI_BASE}1f600.svg`, { method: "HEAD" })
@@ -280,6 +303,16 @@
     const stripped = t.replace(EMOJI_RE, "");
     EMOJI_RE.lastIndex = 0;
     return stripped.trim() === "" && /\S/.test(t) && /\p{Extended_Pictographic}|[\u{1F000}-\u{1FAFF}]/u.test(t);
+  }
+
+  /* Debounce rapid slider input (live volume). */
+  const debounceTimers = {};
+  function debounceCmd(key, ms, fn) {
+    if (debounceTimers[key]) window.clearTimeout(debounceTimers[key]);
+    debounceTimers[key] = window.setTimeout(() => {
+      delete debounceTimers[key];
+      fn();
+    }, ms);
   }
 
   function linkify(text) {
@@ -374,8 +407,10 @@
     renderHeader();
     renderQuick();
     renderChat();
-    renderSoundboard();
+    renderScreens();
+    renderSourcePicker();
     renderMusic();
+    renderSoundboard();
     renderStickers();
     renderSettings();
     renderToast();
@@ -607,8 +642,8 @@
   const TAB_META = {
     chat: ["chat", "Chat", "Peer-to-peer chat · media of any size · stored locally"],
     soundboard: ["soundboard", "Soundboard", "Local playback is instant · everyone hears it live"],
-    music: ["headphones", "Music", "Queue songs · auto-advance · everyone hears it live"],
     stickers: ["sticker", "Stickers", "Tap a sticker to send it to every connected peer"],
+    music: ["music", "Music", "Search YouTube and listen together — play/pause/seek sync for everyone, volume stays yours"],
     settings: ["settings", "Settings", "Audio, squads, hotkeys, overlay and storage"],
   };
 
@@ -676,9 +711,24 @@
     }
   }
 
-  function chatEntryHTML(entry) {
+  function chatEntryHTML(entry, prev) {
     const body = entry.body || {};
     const author = entry.sender || "Unknown";
+    /* Discord-style grouping: consecutive messages from the same person
+       collapse under one header. Stickers always stand alone (and break
+       a group), as do system lines. */
+    const prevBody = (prev && prev.body) || {};
+    const grouped = Boolean(
+      prev &&
+        prev.sender === entry.sender &&
+        Boolean(prev.is_self) === Boolean(entry.is_self) &&
+        body.kind !== "sticker" &&
+        body.kind !== "system" &&
+        prevBody.kind !== "sticker" &&
+        prevBody.kind !== "system" &&
+        entry.at_ms - prev.at_ms >= 0 &&
+        entry.at_ms - prev.at_ms < 5 * 60 * 1000
+    );
     let inner = "";
     if (body.kind === "text") {
       const onlyEmoji = isEmojiOnly(body.text || "");
@@ -715,7 +765,9 @@
       }
     }
     return `
-      <div class="msg${body.kind === "sticker" ? " msg-sticker-row" : ""}">
+      <div class="msg${body.kind === "sticker" ? " msg-sticker-row" : ""}${
+      grouped ? " msg-grouped" : ""
+    }">
         <div class="msg-avatar"><div class="avatar" style="${avatarStyle(
           author
         )}">${esc(avatar(author))}</div></div>
@@ -749,9 +801,9 @@
         avatar(group.name)
       )}</div>
           <h2>${esc(group.name || "Your squad")}</h2>
-          <p>Chat, host files of any size for your squad (they download automatically and can save a copy), fire soundboard clips, queue music and send stickers. Everything stays on your machines.</p>
+          <p>Chat, drop files of any size, fire soundboard clips and send stickers. Everything stays on your machines.</p>
           <div class="row">
-            <button class="ghost" data-action="pick_host_file">${icon("file")}Host file</button>
+            <button class="ghost" data-action="pick_media">${icon("file")}Host file</button>
             <button class="ghost" data-action="tab" data-tab="soundboard">${icon(
         "soundboard"
       )}Soundboard</button>
@@ -761,10 +813,248 @@
           </div>
         </div>`;
     } else {
-      html = S.chat.map(chatEntryHTML).join("");
+      html = S.chat.map((entry, i) => chatEntryHTML(entry, S.chat[i - 1])).join("");
     }
     setHTML("chat-list", html);
     if (nearBottom && scroll) scroll.scrollTop = scroll.scrollHeight;
+  }
+
+
+  /* ------------------------------------------------------------------ */
+  /* screen sharing + music                                             */
+  /* ------------------------------------------------------------------ */
+
+
+  function openSourcePicker() {
+    const root = $("modal-root");
+    if (!root) return;
+    const cfg = (S.snap && S.snap.config) || {};
+    cmd("list_screen_sources", {});
+    root.innerHTML = `
+      <div class="modal-backdrop" data-action="modal_dismiss">
+        <div class="modal" id="screen-picker">
+          <h3>Share what?</h3>
+          <p class="muted">Pick an entire display or a single window. System audio is included either way.</p>
+          <div class="field-row"><span class="field-label">Quality</span>
+            <select id="share-quality" class="text-input" style="max-width:240px">
+              ${screenPresetOptions(screenPresetId(cfg))}
+            </select>
+          </div>
+          <div id="source-list" class="source-list"></div>
+          <p class="hint">Your last source and quality are remembered. On Wayland the system screen-share dialog opens so you can pick a specific window (just like Discord) or a whole display.</p>
+          <div class="modal-actions" style="margin-top:12px">
+            <button class="ghost" data-action="modal_cancel">Cancel</button>
+          </div>
+        </div>
+      </div>`;
+    document.body.classList.add("modal-open");
+    S.pickerSig = "";
+    renderSourcePicker();
+  }
+
+  function renderSourcePicker() {
+    const list = $("source-list");
+    if (!list || !S.snap) return;
+    const sources = (S.snap.screen && S.snap.screen.sources) || [];
+    const last = S.snap.config && S.snap.config.screen_source;
+    const sig = sources.map((x) => x.id).join("|") + "|" + (last || "");
+    if (sig === S.pickerSig) return;
+    S.pickerSig = sig;
+    if (!sources.length) {
+      list.innerHTML = `<div class="music-empty">Looking for displays and windows…</div>`;
+      return;
+    }
+    const row = (x) => `
+      <button class="source-row" data-action="pick_source" data-source="${esc(x.id)}"
+        data-label="${esc(x.label)}" ${x.minimized ? "disabled" : ""}>
+        ${icon(x.kind === "window" ? "window" : "screen")}
+        <span class="source-label">${esc(x.label)}</span>
+        <span class="source-meta">${esc(x.detail)}</span>
+        ${x.id === last ? `<span class="source-badge">last used</span>` : ""}
+      </button>`;
+    const portals = sources.filter((x) => x.kind === "portal");
+    const monitors = sources.filter((x) => x.kind === "monitor");
+    const windows = sources.filter((x) => x.kind !== "monitor" && x.kind !== "portal");
+    list.innerHTML =
+      (portals.length ? `<div class="source-head">System screen picker</div>` + portals.map(row).join("") : "") +
+      (monitors.length ? `<div class="source-head">Entire screens</div>` + monitors.map(row).join("") : "") +
+      (windows.length ? `<div class="source-head">Windows</div>` + windows.map(row).join("") : "");
+  }
+
+  function renderScreens() {
+    const snap = S.snap;
+    if (!snap) return;
+    const shares = (snap.screen && snap.screen.shares) || [];
+    shares.forEach((sh) => {
+      if (sh.jpeg) S.screenJpeg.set(sh.key, sh.jpeg);
+    });
+    const stage = $("screen-stage");
+    if (!stage) return;
+    if (!shares.length) {
+      stage.classList.add("hidden");
+      stage.innerHTML = "";
+      S.screenDigest = "";
+      if (S.theaterKey && !snap.screen.sharing) S.theaterKey = "";
+    } else {
+      const digest =
+        shares.map((sh) => [sh.key, sh.jpeg ? "j" : "", sh.width, sh.height, sh.video ? 1 : 0].join(":")).join("|") +
+        "|" + S.theaterKey;
+      if (digest !== S.screenDigest) {
+        S.screenDigest = digest;
+        const cards = shares
+          .map((sh) => {
+            const url = S.screenJpeg.get(sh.key);
+            const big = S.theaterKey === sh.key ? " big" : "";
+            const media = sh.video
+              ? url
+                ? `<img class="screen-img" data-action="screen_theater" data-key="${esc(sh.key)}" data-title="Click to ${S.theaterKey === sh.key ? "shrink" : "enlarge"}" src="${url}">`
+                : `<div class="screen-wait">${icon("screen")}<span>Waiting for frames…</span></div>`
+              : `<div class="screen-wait">${icon("vol")}<span>Audio-only share</span></div>`;
+            return `<figure class="screen-card${big}">
+              <figcaption>${icon("screen")}<span>${esc(sh.name)} is sharing${sh.video ? ` · ${sh.width}×${sh.height}` : " audio"}</span></figcaption>
+              ${media}
+            </figure>`;
+          })
+          .join("");
+        stage.innerHTML = cards;
+      }
+      stage.classList.remove("hidden");
+    }
+    const sharing = Boolean(snap.screen && snap.screen.sharing);
+    const video = Boolean(snap.screen && snap.screen.video);
+    const btnScreen = $("btn-share-screen");
+    if (btnScreen) {
+      const label = btnScreen.querySelector("span");
+      if (label) label.textContent = sharing && video ? "Stop screen" : "Share screen";
+      btnScreen.classList.toggle("danger", sharing && video);
+    }
+    const btnAudio = $("btn-share-audio");
+    if (btnAudio) {
+      const label = btnAudio.querySelector("span");
+      if (label) label.textContent = sharing && !video ? "Stop audio" : "Audio only";
+      btnAudio.classList.toggle("danger", sharing && !video);
+    }
+  }
+
+  function fmtClock(ms) {
+    const total = Math.max(0, Math.floor((ms || 0) / 1000));
+    const m = Math.floor(total / 60);
+    const sec = total % 60;
+    return `${m}:${String(sec).padStart(2, "0")}`;
+  }
+
+  function renderMusic() {
+    const snap = S.snap;
+    if (!snap || !snap.music) return;
+    const music = snap.music;
+    const track = music.track;
+    const titleEl = $("music-title");
+    if (titleEl) {
+      titleEl.textContent = track ? track.title || "YouTube track" : "Nothing playing";
+    }
+    const stateEl = $("music-state");
+    if (stateEl) {
+      stateEl.textContent = !track
+        ? "Search YouTube and press play — the whole squad listens together, queued by whoever picks the track."
+        : track.downloading
+        ? "Fetching audio for the squad…"
+        : !track.loaded
+        ? "Waiting for the audio to finish loading…"
+        : track.playing
+        ? "Playing for everyone — play/pause/seek are synced, volume is yours alone."
+        : "Paused for everyone.";
+    }
+    const toggle = $("music-toggle");
+    if (toggle && track) {
+      const label = toggle.querySelector("span");
+      const use = toggle.querySelector("use");
+      const want = track.playing ? "Pause" : "Play";
+      if (label && label.textContent !== want) label.textContent = want;
+      if (use) {
+        const href = track.playing ? "#i-pause" : "#i-play";
+        if (use.getAttribute("href") !== href) use.setAttribute("href", href);
+      }
+    }
+    const seek = $("music-seek");
+    if (seek && track && !S.seekDrag && document.activeElement !== seek) {
+      seek.max = Math.max(1, track.duration_ms || 1000);
+      seek.value = Math.min(track.position_ms || 0, track.duration_ms || 1000);
+    }
+    const pos = $("music-pos");
+    if (pos && track) pos.textContent = fmtClock(track.position_ms);
+    const dur = $("music-dur");
+    if (dur && track) dur.textContent = fmtClock(track.duration_ms);
+    const vol = $("music-volume");
+    const cfgVol = snap.config && snap.config.music_volume;
+    if (vol && cfgVol != null && document.activeElement !== vol) {
+      vol.value = cfgVol;
+    }
+    const note = $("music-note");
+    if (note) {
+      note.textContent = !music.yt_dlp_available
+        ? "YouTube needs yt-dlp installed on this machine (pip install yt-dlp, or set TAILVOICE_YTDLP). Sync still works — everyone else can start tracks."
+        : "";
+    }
+    const results = music.results || [];
+    const queue = music.queue || [];
+    const queueSig = JSON.stringify(queue);
+    if (queueSig !== S.musicQueueSig) {
+      S.musicQueueSig = queueSig;
+      const queueBox = $("music-queue");
+      if (queueBox) {
+        if (!queue.length) {
+          queueBox.innerHTML = "";
+          queueBox.classList.add("hidden");
+        } else {
+          queueBox.classList.remove("hidden");
+          queueBox.innerHTML = `
+            <div class="music-queue-head">
+              <span>Up next · ${queue.length}</span>
+              <button class="ghost xs" data-action="music_queue_clear">Clear</button>
+            </div>
+            ${queue
+              .map(
+                (item, index) => `
+              <div class="music-queue-row">
+                <span class="music-queue-index">${index + 1}</span>
+                <span class="music-queue-title" title="${esc(item.title)}">${esc(item.title)}</span>
+                ${item.available === false ? `<span class="music-queue-missing">downloading</span>` : ""}
+                <button class="icon-btn xs" data-action="music_queue_remove" data-index="${index}" title="Remove from queue" aria-label="Remove from queue">
+                  ${icon("close")}
+                </button>
+              </div>`
+              )
+              .join("")}
+            <button class="ghost sm music-queue-next" data-action="music_play_next">Play next now</button>`;
+        }
+      }
+    }
+    const sig = JSON.stringify([results, music.searching, music.track && music.track.video_id]);
+    if (sig !== S.musicSig) {
+      S.musicSig = sig;
+      const box = $("music-results");
+      if (box) {
+        if (!results.length) {
+          box.innerHTML = music.searching
+            ? `<div class="music-empty">Searching YouTube…</div>`
+            : `<div class="music-empty">No results yet — search above, then pick a track.</div>`;
+        } else {
+          box.innerHTML = results
+            .map(
+              (r) => `
+            <div class="music-result-row">
+              <button class="music-result" data-action="music_play" data-id="${esc(r.video_id)}" data-title="${esc(r.title)}" data-duration="${r.duration_ms || 0}">
+                ${icon("music")}
+                <span class="music-result-title">${esc(r.title)}</span>
+                <span class="music-result-meta">${esc(r.author || "")} · ${fmtClock(r.duration_ms)}</span>
+              </button>
+              <button class="ghost sm music-queue-add" data-action="music_queue" data-id="${esc(r.video_id)}" data-title="${esc(r.title)}" data-duration="${r.duration_ms || 0}" title="Add to up next">Queue</button>
+            </div>`
+            )
+            .join("");
+        }
+      }
+    }
   }
 
   function renderSoundboard() {
@@ -813,68 +1103,6 @@
       </button>`
         )
         .join("")
-    );
-  }
-
-  function renderMusic() {
-    const snap = S.snap;
-    if (!snap || !snap.music) return;
-    const music = snap.music;
-    // Keep the volume slider in sync without fighting an active drag.
-    const volInput = document.querySelector('input[data-setting="music_volume"]');
-    if (volInput && document.activeElement !== volInput) {
-      const v = music.volume == null ? 0.85 : music.volume;
-      if (Math.abs(Number(volInput.value) - v) > 0.001) volInput.value = v;
-      updateRangeLabel(volInput);
-    }
-    const sig = JSON.stringify([
-      snap.sounds.map((s) => [s.name, s.path]),
-      music.current && music.current.path,
-      music.queue.map((t) => t.path),
-      music.playing,
-    ]);
-    if (sig === S.musicSig) return;
-    S.musicSig = sig;
-    setHTML(
-      "music-now",
-      music.current
-        ? `<div class="row gap8"><span class="sound-art">${icon("play")}</span><span><strong>${esc(music.current.label || music.current.name)}</strong><br><span class="hint">${music.playing ? "Playing for everyone" : "Queued / starting…"}</span></span></div>`
-        : `<span class="hint">Nothing playing. Pick a track below or press its Queue button.</span>`
-    );
-    setHTML(
-      "music-queue",
-      music.queue && music.queue.length
-        ? music.queue
-            .map(
-              (t, i) => `<div class="field-row"><span>${i + 1}. ${esc(t.label || t.name)}</span><button class="icon-btn xs" data-action="music_queue_remove" data-index="${i}" title="Remove from queue">${icon("trash")}</button></div>`
-            )
-            .join("")
-        : `<span class="hint">Queue is empty — tracks you queue will play here next, automatically.</span>`
-    );
-    const query = (($("music-search") && $("music-search").value) || "").toLowerCase();
-    const items = snap.sounds.filter((s) => s.name.toLowerCase().includes(query));
-    setHTML(
-      "music-grid",
-      items.length
-        ? items
-            .map(
-              (s) => `
-      <div class="sound-card">
-        <div class="sound-top">
-          <span class="sound-art">${icon("headphones")}</span>
-          <span class="sound-meta">
-            <span class="sound-name" title="${esc(s.name)}">${esc(s.name)}</span>
-            <span class="sound-sub">${esc(s.ext.toUpperCase())}</span>
-          </span>
-        </div>
-        <span class="sound-actions">
-          <button class="ghost sm" data-action="music_play" data-name="${esc(s.name)}" data-path="${esc(s.path)}">Play</button>
-          <button class="ghost sm" data-action="music_enqueue" data-name="${esc(s.name)}" data-path="${esc(s.path)}">+ Queue</button>
-        </span>
-      </div>`
-            )
-            .join("")
-        : `<div class="empty">${snap.sounds.length ? "No music matches that search." : "No music yet.<br>Add audio files, queue them, and they auto-advance."}</div>`
     );
   }
 
@@ -1031,6 +1259,7 @@
       peers: roster.map((p) => [p.name, p.addr, p.saved, p.connected, p.muted]),
       counts: [snap.sounds.length, snap.stickers.length],
       ptt: [cfg.push_to_talk, cfg.ptt_key],
+      screen: [cfg.screen_max_width, cfg.screen_fps, cfg.screen_bitrate_kbps, cfg.screen_audio_volume, cfg.close_to_tray],
     });
     if (sig === S.settingsSig) return;
     S.settingsSig = sig;
@@ -1165,7 +1394,6 @@
         ${rangeRow("Voice volume", "audio", "master_voice_volume", cfg.master_voice_volume, 0, 2, 0.05, 100, 0, "%")}
         ${rangeRow("Soundboard (local)", "audio", "local_soundboard_volume", cfg.local_soundboard_volume, 0, 2, 0.05, 100, 0, "%")}
         ${rangeRow("Soundboard (remote)", "audio", "remote_soundboard_volume", cfg.remote_soundboard_volume, 0, 2, 0.05, 100, 0, "%")}
-        ${rangeRow("Music volume", "audio", "music_volume", cfg.music_volume == null ? 0.85 : cfg.music_volume, 0, 2, 0.05, 100, 0, "%")}
         <div class="divider"></div>
         ${switchRow("Push-to-talk (hold instead of voice activation)", "ptt", "value", cfg.push_to_talk)}
         <div class="field">
@@ -1321,6 +1549,21 @@
       : hot.evdev_devices_opened
       ? `${hot.evdev_devices_opened} evdev device(s) open`
       : "Global hotkeys inactive";
+
+    sections.push(
+      card(
+        "Screen sharing & background",
+        `
+        <div class="field-row"><span class="field-label">Stream quality</span>
+          <select class="text-input" style="max-width:240px" data-setting="screen_preset">${screenPresetOptions(screenPresetId(cfg))}</select>
+          <span class="hint">Resolution and frame rate. 720p30 is a good balance; 1080p60 needs a fast Tailscale link.</span></div>
+        ${rangeRow("Incoming screen/game audio volume", "audio", "screen_audio_volume", cfg.screen_audio_volume == null ? 1 : cfg.screen_audio_volume, 0, 2, 0.01, 100, 0, "%")}
+        <div class="divider"></div>
+        ${switchRow("Close window hides to the tray and keeps TailVoice running (voice, sharing, music)", "close_tray", "value", cfg.close_to_tray !== false)}
+        <span class="hint">Use the tray icon (or Quit in Settings) to really exit. On Wayland, sharing opens the system dialog so you can pick a specific window or a full display (same as Discord).</span>`,
+        `<span class="small faint">Games · movies · audio-only</span>`
+      )
+    );
 
     sections.push(
       card(
@@ -1482,7 +1725,10 @@
     if (!snap) return;
     const toast = $("toast");
     if (!toast) return;
-    const msg = snap.status.toast;
+    const local =
+      S.localToast && Date.now() < S.localToast.until ? S.localToast.message : null;
+    if (!local) S.localToast = null;
+    const msg = local || snap.status.toast;
     if (msg) {
       if (toast.textContent !== msg) toast.textContent = msg;
       toast.classList.remove("hidden");
@@ -1516,9 +1762,6 @@
     renderSidebar();
     renderSettings();
     renderSoundboard();
-    renderMusic();
-    S.musicSig = "";
-    renderMusic();
     renderStickers();
     renderRail();
   }
@@ -1688,19 +1931,18 @@
     });
   }
 
-  /* Curated picker set. scripts/fetch-twemoji.sh reads this list and bundles
-     the matching Twemoji SVGs into ui/twemoji/ (Unicode is still what is
-     sent over the wire, so peers without the bundle see the native glyph). */
+  /* Curated picker set. Bundle matching Twemoji SVGs into ui/twemoji/ to
+     match these glyphs; Unicode is still what is sent over the wire. */
   const EMOJI_PICKER = [
     ["Smileys", "😀 😃 😄 😁 😆 😅 🤣 😂 🙂 🙃 🫠 😉 😊 😇 🥰 😍 🤩 😘 😗 😙 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🫢 🤫 🤔 🫡 🤨 😐 😑 😶 🫥 😶‍🌫️ 😏 😒 🙄 😬 😮‍💨 🤥 🫨 😌 😔 😪 🤤 😴 😷 🤒 🤕 🤢 🤮 🤧 🥵 🥶 🥴 😵 😵‍💫 🤯 🤠 🥳 🥸 😎 🤓 🧐"],
     ["Faces & emotion", "😕 😟 🙁 ☹️ 😮 😯 😲 😳 🥺 🦄 😦 😧 😨 😰 😥 😢 😭 😱 😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 😈 👿 💀 ☠️ 💩 🤡 👹 👺 👻 👽 👾 🤖"],
     ["Gestures", "👋 🤚 🖐️ ✋ 🖖 🫳 🫴 👏 🙌 🫶 👐 🤲 🤝 🙏 ✍️ 💅 🤳 💪 🦾 🦿 🦵 🦶 👂 🦻 👃 🧠 🫀 🫁 🦷 🦴 👀 👁️ 👅 👄 🫦"],
-    ["Hands & people", "👍 👎 👊 ✊ 🤛 🤜 👌 🤌 🤏 🤞 🫰 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ 🫵 👉 👶 🧒 👦 👧 🧑 👱 👨 🧔 👩 🧓 👴 👵 🙍 🙎 🙅 🙆 💁 🙋 🧏 🙇 🤦 🤷"],
+    ["Hands & people", "👍 👎 👊 ✊ 🤛 🤜 👌 🤌 🤏 🤞 🫰 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ 🫵 👶 🧒 👦 👧 🧑 👱 👨 🧔 👩 🧓 👴 👵 🙍 🙎 🙅 🙆 💁 🙋 🧏 🙇 🤦 🤷"],
     ["Hearts", "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 ☮️ ✝️ ☪️ 🕉️ ☸️ ✡️ 🔯 🕎 ☯️ ☦️ 🛐 ⛎ 🔮 📿 🧿"],
     ["Animals", "🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐻‍❄️ 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🙈 🙉 🙊 🐒 🐔 🐧 🐦 🦆 🦉 🦇 🐺 🐗 🐴 🦄 🐝 🐛 🦋 🐌 🐞 🐜 🦟 🦗 🕷️ 🐢 🐍 🦎 🦖 🦕 🐙 🦑 🦐 🦀 🐡 🐠 🐟 🐬 🐳 🐋 🦈"],
     ["Food & drink", "🍏 🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🫐 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🍆 🥑 🥦 🥬 🥒 🌶️ 🫑 🌽 🥕 🫒 🧄 🧅 🥔 🍠 🥐 🥯 🍞 🧀 🍳 🍔 🍟 🌭 🍕 🌮 🌯 🍿 🍩 🍪 🎂 🍰 🧁 🍫 🍬 🍭 ☕ 🍵 🍺 🍻 🥂 🍷 🥃 🍸"],
-    ["Objects & symbols", "⚽ 🏀 🏈 ⚾ 🎾 🏐 🎱 🎳 ⛳ 🚗 🚕 🚙 🚌 🚓 🚑 🚒 ✈️ 🚀 🛸 🚁 ⛵ 🚲 🛴 🏍️ ⌚ 📱 💻 ⌨️ 🖥️ 🖨️ 💾 💿 📷 🔋 🔌 💡 🔦 🕯️ 🧯 🛠️ 🔨 ⚙️ 🧰 🔧 🔩 ⚖️ 🔬 🧪 🧬 📚 📖 ✏️ 📌 ✂️ 🔑 🔒 🔓 🔔 🔕 📣 📢 💬 💭 🗯️ ♨️ 🚫 ⛔ 🔞 ☢️ ☣️ ⬆️ ⬇️ ➡️ ⬅️ ↕️ ↔️ ↩️ ↪️ ⤴️ ⤵️ 🔀 🔁 🔂 ▶️ ⏸️ ⏹️ ⏺️ ⏭️ ⏮️ ⏩ ⏪ ⏫ ⏬ ⏸️ ⏏️ 🔼 🔽"],
-    ["Nature & misc", "🔥 ✨ ⭐ 🌟 💫 💥 ☄️ 🌈 ☀️ 🌤️ ⛈️ 🌩️ 🌧️ 🌦️ 🌨️ ❄️ ☃️ ⛄ 🌊 🌋 🏔️ 🏝️ 🏖️ 🌍 🌎 🌏 🪐 🌕 🌙 ⭐ 🌑 🌒 🌓 🌔 🌕 🌖 🌗 🌘 🌙"],
+    ["Objects & symbols", "⚽ 🏀 🏈 ⚾ 🎾 🏐 🎱 🎳 ⛳ 🚗 🚕 🚙 🚌 🚓 🚑 🚒 ✈️ 🚀 🛸 🚁 ⛵ 🚲 🛴 🏍️ ⌚ 📱 💻 ⌨️ 🖥️ 🖨️ 💾 💿 📷 🔋 🔌 💡 🔦 🕯️ 🧯 🛠️ 🔨 ⚙️ 🧰 🔧 🔩 ⚖️ 🔬 🧪 🧬 📚 📖 ✏️ 📌 ✂️ 🔑 🔒 🔓 🔔 🔕 📣 📢 💬 💭 🗯️ ♨️ 🚫 ⛔ 🔞 ☢️ ☣️ ⬆️ ⬇️ ➡️ ⬅️ ↕️ ↔️ ↩️ ↪️ ⤴️ ⤵️ 🔀 🔁 🔂 ▶️ ⏸️ ⏹️ ⏺️ ⏭️ ⏮️ ⏩ ⏪ ⏫ ⏬ ⏏️ 🔼 🔽"],
+    ["Nature & misc", "🔥 ✨ ⭐ 🌟 💫 💥 ☄️ 🌈 ☀️ 🌤️ ⛈️ 🌩️ 🌧️ 🌦️ 🌨️ ❄️ ☃️ ⛄ 🌊 🌋 🏔️ 🏝️ 🏖️ 🌍 🌎 🌏 🪐 🌕 🌙 🌑 🌒 🌓 🌔 🌖 🌗 🌘"],
   ].map(([label, emojis]) => ({ label, emojis: emojis.split(" ").filter(Boolean) }));
 
   function renderEmojiPicker() {
@@ -1770,9 +2012,7 @@
 
   function importDropped(paths) {
     if (!Array.isArray(paths) || !paths.length) return;
-    if (S.tab === "music") {
-      cmd("import_paths", { kind: "music", paths });
-    } else if (S.tab === "soundboard") {
+    if (S.tab === "soundboard") {
       cmd("import_paths", { kind: "sound", paths });
     } else if (S.tab === "stickers") {
       const images = paths.filter((p) => /\.(png|jpe?g|jfif|gif|webp|bmp)$/i.test(p));
@@ -1879,6 +2119,76 @@
       case "toggle_mute":
         toggleVoice("mute");
         break;
+      case "share_screen_toggle": {
+        const sharing = Boolean(S.snap && S.snap.screen && S.snap.screen.sharing);
+        if (sharing) cmd("stop_screen_share", {});
+        else openSourcePicker();
+        break;
+      }
+      case "pick_source": {
+        const qualityEl = $("share-quality");
+        const quality = qualityEl ? qualityEl.value : "720p30";
+        closeModal();
+        cmd("start_screen_share", {
+          video: true,
+          audio: true,
+          source: data.source || "",
+          label: data.label || "",
+          quality,
+        });
+        break;
+      }
+      case "share_audio_toggle": {
+        const sharing = Boolean(S.snap && S.snap.screen && S.snap.screen.sharing);
+        if (sharing) cmd("stop_screen_share", {});
+        else cmd("start_screen_share", { video: false, audio: true });
+        break;
+      }
+      case "screen_theater": {
+        const key = data.key || "";
+        S.theaterKey = S.theaterKey === key ? "" : key;
+        S.screenDigest = "";
+        renderScreens();
+        break;
+      }
+      case "music_search_btn": {
+        const input = $("music-search");
+        const query = input ? input.value.trim() : "";
+        if (query) cmd("music_search", { query });
+        break;
+      }
+      case "music_play":
+        cmd("music_play_result", {
+          video_id: data.id,
+          title: data.title || "",
+          duration_ms: Number(data.duration) || 0,
+        });
+        break;
+      case "music_queue":
+        cmd("music_queue_result", {
+          video_id: data.id,
+          title: data.title || "",
+          duration_ms: Number(data.duration) || 0,
+        });
+        break;
+      case "music_queue_remove":
+        cmd("music_queue_remove", { index: Number(data.index) || 0 });
+        break;
+      case "music_queue_clear":
+        cmd("music_queue_clear", {});
+        break;
+      case "music_play_next":
+        cmd("music_play_next", {});
+        break;
+      case "pick_host_file":
+        cmd("pick_host_file", {});
+        break;
+      case "music_toggle":
+        cmd("music_toggle_play", {});
+        break;
+      case "music_stop":
+        cmd("music_stop", {});
+        break;
       case "toggle_deafen":
         toggleVoice("deafen");
         break;
@@ -1915,45 +2225,22 @@
       case "send_chat":
         sendChat();
         break;
-      case "toggle_emoji_picker":
-        toggleEmojiPicker();
-        break;
-      case "emoji_pick":
-        insertEmoji(data.emoji || "");
-        break;
       case "toggle_sticker_drawer":
         S.drawerOpen = !S.drawerOpen;
         S.drawerSig = "";
         renderStickerDrawer();
         break;
       case "pick_media":
-      case "pick_host_file":
-        cmd("pick_host_file");
+        cmd("pick_files", { kind: "media", multiple: true });
         break;
       case "save_media_file":
         cmd("save_media_file", { path: data.path });
         break;
-      case "pick_music":
-        cmd("pick_music");
+      case "toggle_emoji_picker":
+        toggleEmojiPicker();
         break;
-      case "music_play":
-        cmd("music_play", { name: data.name, path: data.path });
-        break;
-      case "music_enqueue":
-        cmd("music_enqueue", { name: data.name, path: data.path });
-        break;
-      case "music_next":
-      case "music_skip":
-        cmd("music_next");
-        break;
-      case "music_stop":
-        cmd("music_stop");
-        break;
-      case "music_queue_clear":
-        cmd("music_queue_clear");
-        break;
-      case "music_queue_remove":
-        cmd("music_queue_remove", { index: Number(data.index) });
+      case "emoji_pick":
+        insertEmoji(data.emoji || "");
         break;
       case "pick_sound":
         cmd("pick_files", { kind: "sound", multiple: true });
@@ -2113,12 +2400,6 @@
       debounceCmd(`peer_volume:${addr}`, 120, () =>
         cmd("set_peer_volume", { addr, volume: value })
       );
-    } else if (el.dataset.setting === "music_volume") {
-      updateRangeLabel(el);
-      const value = Number(el.value);
-      debounceCmd("music_volume", 120, () =>
-        cmd("music_set_volume", { volume: value })
-      );
     } else if (el.dataset.setting === "theme") {
       /* select fires change */
     }
@@ -2148,6 +2429,10 @@
     } else if (setting === "audio" && el.type === "range") {
       updateRangeLabel(el);
       queueAudio(field, Number(el.value));
+    } else if (setting === "screen_preset") {
+      cmd("set_screen_preset", { preset: el.value });
+    } else if (setting === "close_tray") {
+      cmd("set_close_to_tray", { enabled: el.checked });
     }
   });
 
@@ -2201,6 +2486,9 @@
       } else if (ev.target && ev.target.id === "hotkey-combo") {
         ev.preventDefault();
         addHotkey();
+      } else if (ev.target && ev.target.id === "music-search") {
+        ev.preventDefault();
+        action("music_search_btn", {});
       } else if (ev.target && ev.target.id === "set-name") {
         ev.preventDefault();
         action("save_name", {});
@@ -2211,16 +2499,37 @@
     }
   });
 
-  ["sound-search", "music-search", "sticker-search"].forEach((id) => {
+  const seekEl = $("music-seek");
+  if (seekEl) {
+    seekEl.addEventListener("pointerdown", () => (S.seekDrag = true));
+    seekEl.addEventListener("pointerup", () => (S.seekDrag = false));
+    seekEl.addEventListener("change", () => {
+      cmd("music_seek", { position_ms: Number(seekEl.value) || 0 });
+    });
+  }
+  const volEl = $("music-volume");
+  if (volEl) {
+    let volTimer = 0;
+    const sendVolume = () => {
+      window.clearTimeout(volTimer);
+      volTimer = window.setTimeout(() => {
+        cmd("set_music_volume", { volume: Number(volEl.value) });
+      }, 40);
+    };
+    volEl.addEventListener("input", sendVolume);
+    volEl.addEventListener("change", () => {
+      window.clearTimeout(volTimer);
+      cmd("set_music_volume", { volume: Number(volEl.value) });
+    });
+  }
+
+  ["sound-search", "sticker-search"].forEach((id) => {
     const input = $(id);
     if (!input) return;
     input.addEventListener("input", () => {
       if (id === "sound-search") {
         S.soundSig = "";
         renderSoundboard();
-      } else if (id === "music-search") {
-        S.musicSig = "";
-        renderMusic();
       } else {
         S.stickerSig = "";
         renderStickers();

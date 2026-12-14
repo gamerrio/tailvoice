@@ -12,6 +12,7 @@ mod media;
 mod music;
 mod net;
 mod overlay;
+mod screen;
 mod protocol;
 
 use crate::config::AppPaths;

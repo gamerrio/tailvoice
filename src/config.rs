@@ -110,10 +110,6 @@ impl PeerGroup {
     }
 }
 
-fn default_music_volume() -> f32 {
-    0.85
-}
-
 pub fn make_badge(name: &str) -> String {
     let initials: String = name
         .split_whitespace()
@@ -177,8 +173,6 @@ pub struct AppConfig {
     pub master_voice_volume: f32,
     pub local_soundboard_volume: f32,
     pub remote_soundboard_volume: f32,
-    #[serde(default = "default_music_volume")]
-    pub music_volume: f32,
     pub overlay_enabled: bool,
     pub overlay_corner: OverlayCorner,
     pub overlay_size: u32,
@@ -189,6 +183,21 @@ pub struct AppConfig {
     pub theme: ThemeChoice,
     pub auto_sync_stickers: bool,
     pub auto_sync_sounds: bool,
+    /// Closing the window hides it to the tray and keeps voice/music alive.
+    pub close_to_tray: bool,
+    /// Local (never broadcast) volume of shared group music, 0.0-2.0.
+    pub music_volume: f32,
+    /// Screen-share capture cap: scaled-to width in pixels.
+    pub screen_max_width: u32,
+    pub screen_fps: u32,
+    pub screen_bitrate_kbps: u32,
+    /// Local volume for peers' shared screen/game audio.
+    pub screen_audio_volume: f32,
+    /// Last picked capture source ("monitor:<i>"/"window:<id>"), reused
+    /// on the next share; falls back to the primary display if gone.
+    pub screen_source: Option<String>,
+    /// Human label of the last picked source, for display/notify.
+    pub screen_source_label: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -213,7 +222,6 @@ impl Default for AppConfig {
             master_voice_volume: 1.0,
             local_soundboard_volume: 0.65,
             remote_soundboard_volume: 0.85,
-            music_volume: 0.85,
             overlay_enabled: true,
             overlay_corner: OverlayCorner::TopRight,
             overlay_size: 168,
@@ -237,6 +245,14 @@ impl Default for AppConfig {
             theme: ThemeChoice::Discord,
             auto_sync_stickers: true,
             auto_sync_sounds: true,
+            close_to_tray: true,
+            music_volume: 0.8,
+            screen_max_width: 1280,
+            screen_fps: 30,
+            screen_bitrate_kbps: 2500,
+            screen_audio_volume: 1.0,
+            screen_source: None,
+            screen_source_label: None,
         }
     }
 }
@@ -249,6 +265,7 @@ pub struct AppPaths {
     pub cache_dir: PathBuf,
     pub media_dir: PathBuf,
     pub chat_dir: PathBuf,
+    pub music_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -263,6 +280,7 @@ impl AppPaths {
                 cache_dir: data_dir.join("cache"),
                 media_dir: data_dir.join("media"),
                 chat_dir: data_dir.join("chat"),
+                music_dir: data_dir.join("music"),
             };
             let _ = fs::create_dir_all(&cfg_dir);
             let _ = fs::create_dir_all(&paths.sounds_dir);
@@ -270,6 +288,7 @@ impl AppPaths {
             let _ = fs::create_dir_all(&paths.cache_dir);
             let _ = fs::create_dir_all(&paths.media_dir);
             let _ = fs::create_dir_all(&paths.chat_dir);
+            let _ = fs::create_dir_all(&paths.music_dir);
             paths
         } else {
             let base = PathBuf::from(".tailvoice");
@@ -280,12 +299,14 @@ impl AppPaths {
                 cache_dir: base.join("cache"),
                 media_dir: base.join("media"),
                 chat_dir: base.join("chat"),
+                music_dir: base.join("music"),
             };
             let _ = fs::create_dir_all(&paths.sounds_dir);
             let _ = fs::create_dir_all(&paths.stickers_dir);
             let _ = fs::create_dir_all(&paths.cache_dir);
             let _ = fs::create_dir_all(&paths.media_dir);
             let _ = fs::create_dir_all(&paths.chat_dir);
+            let _ = fs::create_dir_all(&paths.music_dir);
             paths
         }
     }
@@ -359,6 +380,7 @@ mod tests {
             cache_dir: dir.clone(),
             media_dir: dir.clone(),
             chat_dir: dir.clone(),
+            music_dir: dir.clone(),
         };
         let loaded = paths.load_config();
         assert_eq!(loaded.groups.len(), 1);

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 const MAX_VOICE_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 12; // 240 ms jitter buffer
 const MAX_SOUNDBOARD_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 16; // 320 ms
+const MAX_SCREEN_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 25; // 500 ms
 
 #[derive(Clone, Debug)]
 pub struct OutboundAudio {
@@ -28,6 +29,10 @@ pub struct AudioSettings {
     pub master_voice_volume: f32,
     pub local_soundboard_volume: f32,
     pub remote_soundboard_volume: f32,
+    /// Volume of peers' shared screen/game audio (local setting).
+    pub screen_volume: f32,
+    /// Local volume of shared group music. Never broadcast: each listener
+    /// sets their own.
     pub music_volume: f32,
 }
 
@@ -40,7 +45,8 @@ impl Default for AudioSettings {
             master_voice_volume: 1.0,
             local_soundboard_volume: 0.65,
             remote_soundboard_volume: 0.85,
-            music_volume: 0.85,
+            screen_volume: 1.0,
+            music_volume: 0.8,
         }
     }
 }
@@ -48,16 +54,20 @@ impl Default for AudioSettings {
 pub struct PeerAudioBuffer {
     pub voice_queue: VecDeque<f32>,
     pub sound_queue: VecDeque<f32>,
+    pub screen_queue: VecDeque<f32>,
     pub voice_volume: f32,
     pub muted: bool,
     pub soundboard_muted: bool,
+    pub screen_muted: bool,
     pub last_voice_at: Option<Instant>,
     pub last_sound_at: Option<Instant>,
+    pub last_screen_at: Option<Instant>,
     /// A remote stream only starts once a little audio has queued up. Without
     /// this pre-roll the queue sits right at empty and any scheduling or
     /// network jitter drops a gap into the output.
     voice_started: bool,
     sound_started: bool,
+    screen_started: bool,
 }
 
 impl Default for PeerAudioBuffer {
@@ -65,13 +75,17 @@ impl Default for PeerAudioBuffer {
         Self {
             voice_queue: VecDeque::with_capacity(MAX_VOICE_QUEUE_SAMPLES),
             sound_queue: VecDeque::with_capacity(MAX_SOUNDBOARD_QUEUE_SAMPLES),
+            screen_queue: VecDeque::with_capacity(MAX_SCREEN_QUEUE_SAMPLES),
             voice_volume: 1.0,
             muted: false,
             soundboard_muted: false,
+            screen_muted: false,
             last_voice_at: None,
             last_sound_at: None,
+            last_screen_at: None,
             voice_started: false,
             sound_started: false,
+            screen_started: false,
         }
     }
 }
@@ -89,11 +103,41 @@ struct ActiveSoundClip {
     net_done_at: Option<Instant>,
 }
 
-struct MusicClip {
-    pcm: Arc<Vec<f32>>,
-    net_cursor: usize,
-    monitor_cursor: usize,
-    net_done_at: Option<Instant>,
+/// Locally-played copy of the shared group-music track. Every listener
+/// decodes the same track on their own machine and only the transport
+/// (play/pause/seek) is synchronized over the mesh, so `gain` here is a
+/// purely local, individual volume.
+pub struct MusicState {
+    pub pcm: Option<Arc<Vec<f32>>>,
+    pub title: String,
+    pub video_id: String,
+    /// Fractional playhead in 48 kHz samples.
+    pub cursor: f64,
+    pub playing: bool,
+    pub gain: f32,
+}
+
+impl Default for MusicState {
+    fn default() -> Self {
+        Self {
+            pcm: None,
+            title: String::new(),
+            video_id: String::new(),
+            cursor: 0.0,
+            playing: false,
+            gain: 0.8,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MusicSnapshot {
+    pub loaded: bool,
+    pub playing: bool,
+    pub title: String,
+    pub video_id: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
 }
 
 pub struct AudioShared {
@@ -104,12 +148,13 @@ pub struct AudioShared {
     pub mic_transmitting: AtomicBool,
     pub settings: Mutex<AudioSettings>,
     pub peers: Mutex<HashMap<SocketAddr, PeerAudioBuffer>>,
+    pub music: Mutex<MusicState>,
     active_clips: Mutex<Vec<ActiveSoundClip>>,
-    music: Mutex<Option<MusicClip>>,
 }
 
 impl AudioShared {
     pub fn new(settings: AudioSettings) -> Arc<Self> {
+        let music_gain = settings.music_volume;
         Arc::new(Self {
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
@@ -118,8 +163,11 @@ impl AudioShared {
             mic_transmitting: AtomicBool::new(false),
             settings: Mutex::new(settings),
             peers: Mutex::new(HashMap::new()),
+            music: Mutex::new(MusicState {
+                gain: music_gain,
+                ..Default::default()
+            }),
             active_clips: Mutex::new(Vec::new()),
-            music: Mutex::new(None),
         })
     }
 
@@ -138,40 +186,6 @@ impl AudioShared {
 
     pub fn stop_all_sounds(&self) {
         self.active_clips.lock().unwrap().clear();
-    }
-
-    /// Set the music gain (0.0–2.0). Applied both to the local monitor mix in
-    /// `fill_output_48k` and to the frames the pacer sends peers, so moving
-    /// the slider is audible immediately in both places.
-    pub fn music_set_volume(&self, vol: f32) {
-        self.settings.lock().unwrap().music_volume = vol.clamp(0.0, 2.0);
-    }
-
-    pub fn music_volume(&self) -> f32 {
-        self.settings.lock().unwrap().music_volume
-    }
-
-    pub fn music_play(&self, pcm: Arc<Vec<f32>>) {
-        *self.music.lock().unwrap() = Some(MusicClip {
-            pcm,
-            net_cursor: 0,
-            monitor_cursor: 0,
-            net_done_at: None,
-        });
-    }
-
-    pub fn music_stop(&self) {
-        *self.music.lock().unwrap() = None;
-    }
-
-    /// True while either cursor still has samples to render/send.
-    pub fn music_is_active(&self) -> bool {
-        match &*self.music.lock().unwrap() {
-            Some(clip) => {
-                clip.monitor_cursor < clip.pcm.len() || clip.net_cursor < clip.pcm.len()
-            }
-            None => false,
-        }
     }
 
     #[allow(dead_code)]
@@ -235,6 +249,26 @@ impl AudioShared {
                 entry.sound_queue.extend(samples);
                 entry.last_sound_at = Some(Instant::now());
             }
+            AudioKind::Screen => {
+                if entry.screen_muted {
+                    return;
+                }
+                if entry
+                    .last_screen_at
+                    .map(|t| t.elapsed() > Duration::from_millis(400))
+                    .unwrap_or(true)
+                {
+                    entry.screen_started = false;
+                }
+                if entry.screen_queue.len() + samples.len() > MAX_SCREEN_QUEUE_SAMPLES {
+                    let drop = (entry.screen_queue.len() + samples.len())
+                        .saturating_sub(MAX_SCREEN_QUEUE_SAMPLES)
+                        .min(entry.screen_queue.len());
+                    entry.screen_queue.drain(..drop);
+                }
+                entry.screen_queue.extend(samples);
+                entry.last_screen_at = Some(Instant::now());
+            }
         }
     }
 
@@ -246,6 +280,25 @@ impl AudioShared {
             entry.voice_queue.clear();
             entry.voice_started = false;
         }
+    }
+
+    pub fn set_peer_screen_muted(&self, addr: SocketAddr, muted: bool) {
+        let mut peers = self.peers.lock().unwrap();
+        let entry = peers.entry(addr).or_default();
+        entry.screen_muted = muted;
+        if muted {
+            entry.screen_queue.clear();
+            entry.screen_started = false;
+        }
+    }
+
+    pub fn is_peer_screening(&self, addr: &SocketAddr) -> bool {
+        let peers = self.peers.lock().unwrap();
+        peers
+            .get(addr)
+            .and_then(|p| p.last_screen_at)
+            .map(|t| t.elapsed() < Duration::from_millis(600))
+            .unwrap_or(false)
     }
 
     pub fn set_peer_soundboard_muted(&self, addr: SocketAddr, muted: bool) {
@@ -281,6 +334,82 @@ impl AudioShared {
             .and_then(|p| p.last_sound_at)
             .map(|t| t.elapsed() < Duration::from_millis(260))
             .unwrap_or(false)
+    }
+
+    // ----- shared group music (local playback, synced transport) ----------
+
+    pub fn music_load(&self, video_id: &str, title: &str, pcm: Arc<Vec<f32>>) {
+        let mut m = self.music.lock().unwrap();
+        m.video_id = video_id.to_string();
+        m.title = title.to_string();
+        m.pcm = Some(pcm);
+        m.cursor = 0.0;
+        m.playing = false;
+    }
+
+    fn music_seek_locked(m: &mut MusicState, position_ms: u64) {
+        let samples = position_ms.saturating_mul(TARGET_SAMPLE_RATE as u64 / 1000) as f64;
+        m.cursor = match &m.pcm {
+            Some(pcm) if !pcm.is_empty() => samples.min((pcm.len() - 1) as f64),
+            _ => samples,
+        };
+    }
+
+    pub fn music_play_at(&self, position_ms: u64) {
+        let mut m = self.music.lock().unwrap();
+        if m.pcm.is_none() {
+            return;
+        }
+        Self::music_seek_locked(&mut m, position_ms);
+        m.playing = true;
+    }
+
+    pub fn music_pause_at(&self, position_ms: Option<u64>) {
+        let mut m = self.music.lock().unwrap();
+        if let Some(pos) = position_ms {
+            Self::music_seek_locked(&mut m, pos);
+        }
+        m.playing = false;
+    }
+
+    pub fn music_seek(&self, position_ms: u64) {
+        let mut m = self.music.lock().unwrap();
+        Self::music_seek_locked(&mut m, position_ms);
+    }
+
+    pub fn music_stop(&self) {
+        let mut m = self.music.lock().unwrap();
+        m.pcm = None;
+        m.title.clear();
+        m.video_id.clear();
+        m.cursor = 0.0;
+        m.playing = false;
+    }
+
+    pub fn music_set_volume(&self, volume: f32) {
+        self.music.lock().unwrap().gain = volume.clamp(0.0, 2.0);
+    }
+
+    pub fn music_position_ms(&self) -> u64 {
+        let m = self.music.lock().unwrap();
+        (m.cursor / (TARGET_SAMPLE_RATE as f64 / 1000.0)) as u64
+    }
+
+    pub fn music_snapshot(&self) -> MusicSnapshot {
+        let m = self.music.lock().unwrap();
+        let duration_ms = m
+            .pcm
+            .as_ref()
+            .map(|p| (p.len() as u64 * 1000) / TARGET_SAMPLE_RATE as u64)
+            .unwrap_or(0);
+        MusicSnapshot {
+            loaded: m.pcm.is_some(),
+            playing: m.playing,
+            title: m.title.clone(),
+            video_id: m.video_id.clone(),
+            position_ms: (m.cursor / (TARGET_SAMPLE_RATE as f64 / 1000.0)) as u64,
+            duration_ms,
+        }
     }
 
     pub fn process_mic_frame_48k(
@@ -334,15 +463,17 @@ impl AudioShared {
     pub fn fill_output_48k(&self, out: &mut [f32]) {
         let settings = self.settings.lock().unwrap().clone();
 
-        let mut clips = self.active_clips.lock().unwrap();
         let mut music = self.music.lock().unwrap();
+        let mut clips = self.active_clips.lock().unwrap();
         if self.deafened.load(Ordering::Relaxed) {
+            // Group music keeps playing silently while deafened; the next
+            // sync packet from the controller re-aligns the playhead.
+            if music.playing {
+                music.cursor += out.len() as f64;
+            }
             // Keep local monitoring aligned with the network pacer so that
             // undeafening never replays audio that has already gone out.
             for clip in clips.iter_mut() {
-                clip.monitor_cursor = clip.net_cursor;
-            }
-            if let Some(clip) = music.as_mut() {
                 clip.monitor_cursor = clip.net_cursor;
             }
             out.fill(0.0);
@@ -363,10 +494,15 @@ impl AudioShared {
                     clip.monitor_cursor += 1;
                 }
             }
-            if let Some(clip) = music.as_mut() {
-                if let Some(&s) = clip.pcm.get(clip.monitor_cursor) {
-                    mix += s * settings.music_volume;
-                    clip.monitor_cursor += 1;
+            if music.playing {
+                if let Some(pcm) = &music.pcm {
+                    let idx = music.cursor as usize;
+                    if idx < pcm.len() {
+                        mix += pcm[idx] * music.gain;
+                        music.cursor += 1.0;
+                    } else {
+                        music.playing = false;
+                    }
                 }
             }
             for peer in peers.values_mut() {
@@ -386,21 +522,20 @@ impl AudioShared {
                         }
                     }
                 }
+                if !peer.screen_muted {
+                    if peer.screen_started || peer.screen_queue.len() >= FRAME_SAMPLES * 2 {
+                        peer.screen_started = true;
+                        if let Some(s) = peer.screen_queue.pop_front() {
+                            mix += s * settings.screen_volume;
+                        }
+                    }
+                }
             }
             *sample = mix.tanh();
         }
         clips.retain(|clip| {
             clip.monitor_cursor < clip.pcm.len() || clip.net_cursor < clip.pcm.len()
         });
-        let music_done = match &*music {
-            Some(clip) => {
-                clip.monitor_cursor >= clip.pcm.len() && clip.net_cursor >= clip.pcm.len()
-            }
-            None => false,
-        };
-        if music_done {
-            *music = None;
-        }
     }
 }
 
@@ -674,44 +809,6 @@ fn spawn_soundboard_pacer(shared: Arc<AudioShared>, net_tx: Sender<OutboundAudio
                     }
                 }
 
-                // Music rides the same Soundboard wire kind as the
-                // soundboard, at the music gain, so no protocol change is
-                // needed and peers hear the volume change too.
-                {
-                    let music_vol = shared.music_volume();
-                    let deafened = shared.deafened.load(Ordering::Relaxed);
-                    let mut music = shared.music.lock().unwrap();
-                    let done = match music.as_mut() {
-                        Some(clip) => {
-                            let avail = clip.pcm.len().saturating_sub(clip.net_cursor);
-                            if avail == 0 {
-                                let monitor_done =
-                                    clip.monitor_cursor >= clip.pcm.len();
-                                let stalled = clip
-                                    .net_done_at
-                                    .map(|t| t.elapsed() > Duration::from_secs(2))
-                                    .unwrap_or(true);
-                                monitor_done || stalled || deafened
-                            } else {
-                                any_active = true;
-                                let n = avail.min(FRAME_SAMPLES);
-                                for j in 0..n {
-                                    mixed[j] += clip.pcm[clip.net_cursor + j] * music_vol;
-                                }
-                                clip.net_cursor += n;
-                                if clip.net_cursor >= clip.pcm.len() {
-                                    clip.net_done_at = Some(Instant::now());
-                                }
-                                false
-                            }
-                        }
-                        None => false,
-                    };
-                    if done {
-                        *music = None;
-                    }
-                }
-
                 if !any_active {
                     continue;
                 }
@@ -952,34 +1049,6 @@ mod tests {
             out.iter().all(|s| (*s - expected).abs() < 1e-6),
             "local monitoring had gaps or discontinuities"
         );
-    }
-
-    #[test]
-    fn music_set_volume_changes_audible_gain() {
-        // Small samples keep tanh() near-linear so gain ratios stay readable.
-        let render = |vol: f32| {
-            let shared = AudioShared::new(AudioSettings::default());
-            shared.music_set_volume(vol);
-            assert_eq!(shared.music_volume(), vol);
-            shared.music_play(Arc::new(vec![0.1; FRAME_SAMPLES]));
-            let mut out = vec![0.0_f32; FRAME_SAMPLES];
-            shared.fill_output_48k(&mut out);
-            out[0]
-        };
-        let silent = render(0.0);
-        let half = render(0.5);
-        let full = render(1.0);
-        assert!(silent.abs() < 1e-9, "volume 0 must be silent, got {silent}");
-        assert!(half.abs() > 0.01 && full.abs() > half.abs());
-        let ratio = full / half;
-        assert!(
-            (ratio - 2.0).abs() < 0.05,
-            "doubling music_set_volume should ~double gain, ratio={ratio}"
-        );
-        // Clamped to the documented 0.0–2.0 range.
-        let shared = AudioShared::new(AudioSettings::default());
-        shared.music_set_volume(9.0);
-        assert_eq!(shared.music_volume(), 2.0);
     }
 
     #[test]

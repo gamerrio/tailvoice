@@ -23,6 +23,10 @@ pub struct PeerInfo {
     pub rtt_ms: Option<u32>,
     /// Milliseconds since the last packet from this peer, when known.
     pub last_seen_ms: Option<u64>,
+    pub screen_sharing: bool,
+    pub screen_video: bool,
+    pub screen_width: u16,
+    pub screen_height: u16,
 }
 
 pub struct AutoSync {
@@ -76,6 +80,30 @@ pub enum NetCommand {
     PingPeer {
         addr: SocketAddr,
     },
+    /// Broadcast screenshot presence (also remembered for late joiners).
+    SetScreenState {
+        sharing: bool,
+        video: bool,
+        width: u16,
+        height: u16,
+    },
+    /// One encoded H.264 access unit to fragment out to connected peers.
+    ScreenShareFrame {
+        au: Vec<u8>,
+        width: u16,
+        height: u16,
+        keyframe: bool,
+    },
+    /// Broadcast a group-music transport command.
+    SendMusicControl {
+        seq: u64,
+        action: u8,
+        video_id: String,
+        title: String,
+        position_ms: u64,
+        duration_ms: u64,
+        sent_at_ms: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +116,29 @@ pub struct ReceivedStickerEvent {
 pub struct ReceivedChatEvent {
     pub sender_name: String,
     pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReceivedScreenFrame {
+    pub addr: SocketAddr,
+    pub sender_name: String,
+    pub au: Vec<u8>,
+    pub width: u16,
+    pub height: u16,
+    pub keyframe: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReceivedMusicEvent {
+    pub addr: SocketAddr,
+    pub sender_name: String,
+    pub seq: u64,
+    pub action: u8,
+    pub video_id: String,
+    pub title: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub sent_at_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +173,20 @@ struct PeerRecord {
     pending_ping: Option<(u64, Instant)>,
     rtt_ms: Option<u32>,
     last_ping_at: Option<Instant>,
+    screen_sharing: bool,
+    screen_video: bool,
+    screen_width: u16,
+    screen_height: u16,
+}
+
+struct PartialScreenFrame {
+    chunks: Vec<Option<Vec<u8>>>,
+    received: usize,
+    total: u16,
+    width: u16,
+    height: u16,
+    keyframe: bool,
+    started: Instant,
 }
 
 enum OutboundSource {
@@ -350,6 +415,8 @@ pub fn start_network(
     sticker_rx_tx: Sender<ReceivedStickerEvent>,
     chat_rx_tx: Sender<ReceivedChatEvent>,
     media_rx_tx: Sender<ReceivedMediaEvent>,
+    screen_rx_tx: Sender<ReceivedScreenFrame>,
+    music_rx_tx: Sender<ReceivedMusicEvent>,
     auto_sync: Arc<AutoSync>,
 ) -> NetworkHandle {
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<NetCommand>();
@@ -389,6 +456,14 @@ pub fn start_network(
                 sticker_rx_tx,
                 chat_rx_tx,
                 media_rx_tx,
+                screen_rx_tx,
+                music_rx_tx,
+                partial_frames: HashMap::new(),
+                next_frame_id: 1,
+                my_screen_sharing: false,
+                my_screen_video: false,
+                my_screen_width: 0,
+                my_screen_height: 0,
                 peers_snapshot: snapshot_clone,
                 auto_sync,
                 outbound_files: HashMap::new(),
@@ -428,6 +503,14 @@ struct Mesh {
     sticker_rx_tx: Sender<ReceivedStickerEvent>,
     chat_rx_tx: Sender<ReceivedChatEvent>,
     media_rx_tx: Sender<ReceivedMediaEvent>,
+    screen_rx_tx: Sender<ReceivedScreenFrame>,
+    music_rx_tx: Sender<ReceivedMusicEvent>,
+    partial_frames: HashMap<(SocketAddr, u32), PartialScreenFrame>,
+    next_frame_id: u32,
+    my_screen_sharing: bool,
+    my_screen_video: bool,
+    my_screen_width: u16,
+    my_screen_height: u16,
     peers_snapshot: Arc<Mutex<Vec<PeerInfo>>>,
     auto_sync: Arc<AutoSync>,
     outbound_files: HashMap<[u8; 32], OutboundFileJob>,
@@ -458,6 +541,10 @@ impl Mesh {
                         pending_ping: None,
                         rtt_ms: None,
                         last_ping_at: None,
+                                screen_sharing: false,
+                                screen_video: false,
+                                screen_width: 0,
+                                screen_height: 0,
                     },
                 );
             }
@@ -540,6 +627,10 @@ impl Mesh {
                         pending_ping: None,
                         rtt_ms: None,
                         last_ping_at: None,
+                                screen_sharing: false,
+                                screen_video: false,
+                                screen_width: 0,
+                                screen_height: 0,
                     });
                     if manual {
                         rec.manual = true;
@@ -574,6 +665,10 @@ impl Mesh {
                                 pending_ping: None,
                                 rtt_ms: None,
                                 last_ping_at: None,
+                                screen_sharing: false,
+                                screen_video: false,
+                                screen_width: 0,
+                                screen_height: 0,
                             },
                         );
                     }
@@ -691,7 +786,104 @@ impl Mesh {
             NetCommand::PingPeer { addr } => {
                 self.send_ping(addr);
             }
+            NetCommand::SetScreenState {
+                sharing,
+                video,
+                width,
+                height,
+            } => {
+                self.my_screen_sharing = sharing;
+                self.my_screen_video = video;
+                self.my_screen_width = width;
+                self.my_screen_height = height;
+                self.broadcast_screen_state();
+            }
+            NetCommand::ScreenShareFrame {
+                au,
+                width,
+                height,
+                keyframe,
+            } => {
+                if au.len() > 4_000_000 {
+                    return;
+                }
+                self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
+                let frame_id = self.next_frame_id;
+                let chunks: Vec<&[u8]> = au.chunks(1100).collect();
+                let total = chunks.len().max(1) as u16;
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    let bytes = Packet::ScreenFrame {
+                        frame_id,
+                        chunk_idx: idx as u16,
+                        total_chunks: total,
+                        keyframe,
+                        width,
+                        height,
+                        data: chunk.to_vec(),
+                    }
+                    .encode();
+                    for p in self.peers.values() {
+                        if p.connected {
+                            let _ = self.socket.send_to(&bytes, p.addr);
+                        }
+                    }
+                }
+            }
+            NetCommand::SendMusicControl {
+                seq,
+                action,
+                video_id,
+                title,
+                position_ms,
+                duration_ms,
+                sent_at_ms,
+            } => {
+                let bytes = Packet::MusicControl {
+                    seq,
+                    action,
+                    video_id,
+                    title,
+                    position_ms,
+                    duration_ms,
+                    sent_at_ms,
+                }
+                .encode();
+                for p in self.peers.values() {
+                    if p.connected {
+                        let _ = self.socket.send_to(&bytes, p.addr);
+                    }
+                }
+            }
         }
+    }
+
+    fn broadcast_screen_state(&self) {
+        let bytes = Packet::ScreenState {
+            sharing: self.my_screen_sharing,
+            video: self.my_screen_video,
+            width: self.my_screen_width,
+            height: self.my_screen_height,
+        }
+        .encode();
+        for p in self.peers.values() {
+            if p.connected {
+                let _ = self.socket.send_to(&bytes, p.addr);
+            }
+        }
+    }
+
+    fn send_my_screen_state(&self, addr: SocketAddr) {
+        if !self.my_screen_sharing {
+            return;
+        }
+        let bytes = Packet::ScreenState {
+            sharing: true,
+            video: self.my_screen_video,
+            width: self.my_screen_width,
+            height: self.my_screen_height,
+        }
+        .encode();
+        let _ = self.socket.send_to(&bytes, addr);
     }
 
     fn send_ping(&mut self, addr: SocketAddr) {
@@ -808,6 +1000,10 @@ impl Mesh {
                     pending_ping: None,
                     rtt_ms: None,
                     last_ping_at: None,
+                                screen_sharing: false,
+                                screen_video: false,
+                                screen_width: 0,
+                                screen_height: 0,
                 });
                 rec.name = if name.is_empty() {
                     src.to_string()
@@ -824,6 +1020,7 @@ impl Mesh {
                 }
                 .encode();
                 let _ = self.socket.send_to(&ack, src);
+                self.send_my_screen_state(src);
                 if !was_connected {
                     self.maybe_send_inventory(src);
                 }
@@ -841,6 +1038,7 @@ impl Mesh {
                     }
                 }
                 if !was_connected {
+                    self.send_my_screen_state(src);
                     self.maybe_send_inventory(src);
                 }
             }
@@ -875,6 +1073,10 @@ impl Mesh {
                                 pending_ping: None,
                                 rtt_ms: None,
                                 last_ping_at: None,
+                                screen_sharing: false,
+                                screen_video: false,
+                                screen_width: 0,
+                                screen_height: 0,
                             },
                         );
                         let hello = Packet::Hello {
@@ -979,6 +1181,70 @@ impl Mesh {
                     job.pending_peers.remove(&src);
                 }
             }
+            Packet::ScreenState {
+                sharing,
+                video,
+                width,
+                height,
+            } => {
+                if let Some(rec) = self.peers.get_mut(&src) {
+                    rec.connected = true;
+                    rec.last_seen = Some(now);
+                    rec.screen_sharing = sharing;
+                    rec.screen_video = video;
+                    if width > 0 {
+                        rec.screen_width = width;
+                    }
+                    if height > 0 {
+                        rec.screen_height = height;
+                    }
+                }
+            }
+            Packet::ScreenFrame {
+                frame_id,
+                chunk_idx,
+                total_chunks,
+                keyframe,
+                width,
+                height,
+                data,
+            } => {
+                if let Some(rec) = self.peers.get_mut(&src) {
+                    rec.connected = true;
+                    rec.last_seen = Some(now);
+                    rec.screen_width = width;
+                    rec.screen_height = height;
+                }
+                self.handle_screen_fragment(
+                    src, frame_id, chunk_idx, total_chunks, keyframe, width, height, data,
+                );
+            }
+            Packet::MusicControl {
+                seq,
+                action,
+                video_id,
+                title,
+                position_ms,
+                duration_ms,
+                sent_at_ms,
+            } => {
+                if let Some(rec) = self.peers.get_mut(&src) {
+                    rec.connected = true;
+                    rec.last_seen = Some(now);
+                }
+                let sender_name = self.peer_name(src);
+                let _ = self.music_rx_tx.send(ReceivedMusicEvent {
+                    addr: src,
+                    sender_name,
+                    seq,
+                    action,
+                    video_id,
+                    title,
+                    position_ms,
+                    duration_ms,
+                    sent_at_ms,
+                });
+            }
             Packet::InventoryItem {
                 hash,
                 kind,
@@ -993,6 +1259,61 @@ impl Mesh {
                 self.handle_inventory_item(src, hash, kind, total_bytes, ext, name, now);
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_screen_fragment(
+        &mut self,
+        src: SocketAddr,
+        frame_id: u32,
+        chunk_idx: u16,
+        total_chunks: u16,
+        keyframe: bool,
+        width: u16,
+        height: u16,
+        data: Vec<u8>,
+    ) {
+        if total_chunks == 0 || total_chunks > 4000 || chunk_idx >= total_chunks || data.len() > 1200 {
+            return;
+        }
+        // A newer frame supersedes any incomplete older one from this peer.
+        self.partial_frames
+            .retain(|(addr, id), _| *addr != src || *id >= frame_id);
+        let key = (src, frame_id);
+        let entry = self.partial_frames.entry(key).or_insert_with(|| PartialScreenFrame {
+            chunks: vec![None; total_chunks as usize],
+            received: 0,
+            total: total_chunks,
+            width,
+            height,
+            keyframe,
+            started: Instant::now(),
+        });
+        if entry.total != total_chunks {
+            return;
+        }
+        if entry.chunks[chunk_idx as usize].is_none() {
+            entry.chunks[chunk_idx as usize] = Some(data);
+            entry.received += 1;
+        }
+        if entry.received >= entry.total as usize {
+            let done = self.partial_frames.remove(&key).expect("just inserted");
+            let mut au = Vec::new();
+            for chunk in done.chunks.into_iter().flatten() {
+                au.extend_from_slice(&chunk);
+            }
+            let sender_name = self.peer_name(src);
+            let _ = self.screen_rx_tx.try_send(ReceivedScreenFrame {
+                addr: src,
+                sender_name,
+                au,
+                width: done.width,
+                height: done.height,
+                keyframe: done.keyframe,
+            });
+        }
+        self.partial_frames
+            .retain(|_, p| p.started.elapsed() < Duration::from_secs(3));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1544,6 +1865,10 @@ impl Mesh {
                 last_seen_ms: p
                     .last_seen
                     .map(|seen| now.duration_since(seen).as_millis().min(u64::MAX as u128) as u64),
+                screen_sharing: p.screen_sharing,
+                screen_video: p.screen_video,
+                screen_width: p.screen_width,
+                screen_height: p.screen_height,
             })
             .collect();
         list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -1598,7 +1923,11 @@ mod tests {
         let (ch_tx_a, _ch_rx_a) = crossbeam_channel::unbounded();
         let (ch_tx_b, _ch_rx_b) = crossbeam_channel::unbounded();
         let (md_tx_a, _md_rx_a) = crossbeam_channel::unbounded();
+        let (_sc_tx_a, _sc_rx_a) = crossbeam_channel::unbounded();
+        let (_mu_tx_a, _mu_rx_a) = crossbeam_channel::unbounded();
         let (md_tx_b, md_rx_b) = crossbeam_channel::unbounded();
+        let (_sc_tx_b, _sc_rx_b) = crossbeam_channel::unbounded();
+        let (_mu_tx_b, _mu_rx_b) = crossbeam_channel::unbounded();
 
         let net_a = start_network(
             0,
@@ -1610,6 +1939,8 @@ mod tests {
             st_tx_a,
             ch_tx_a,
             md_tx_a,
+            _sc_tx_a,
+            _mu_tx_a,
             AutoSync::new(true, true),
         );
         let net_b = start_network(
@@ -1622,6 +1953,8 @@ mod tests {
             st_tx_b,
             ch_tx_b,
             md_tx_b,
+            _sc_tx_b,
+            _mu_tx_b,
             AutoSync::new(true, true),
         );
 
@@ -1676,7 +2009,11 @@ mod tests {
         let (ch_tx_a, _ch_rx_a) = crossbeam_channel::unbounded();
         let (ch_tx_b, ch_rx_b) = crossbeam_channel::unbounded();
         let (md_tx_a, _md_rx_a) = crossbeam_channel::unbounded();
+        let (_sc_tx_a, _sc_rx_a) = crossbeam_channel::unbounded();
+        let (_mu_tx_a, _mu_rx_a) = crossbeam_channel::unbounded();
         let (md_tx_b, _md_rx_b) = crossbeam_channel::unbounded();
+        let (_sc_tx_b, _sc_rx_b) = crossbeam_channel::unbounded();
+        let (_mu_tx_b, _mu_rx_b) = crossbeam_channel::unbounded();
         let sync_a = AutoSync::new(true, true);
         let sync_b = AutoSync::new(true, true);
 
@@ -1690,6 +2027,8 @@ mod tests {
             st_tx_a,
             ch_tx_a,
             md_tx_a,
+            _sc_tx_a,
+            _mu_tx_a,
             sync_a,
         );
         let net_b = start_network(
@@ -1702,6 +2041,8 @@ mod tests {
             st_tx_b,
             ch_tx_b,
             md_tx_b,
+            _sc_tx_b,
+            _mu_tx_b,
             sync_b,
         );
         assert!(net_a.bind_error.is_none());

@@ -5,7 +5,7 @@ edition = "2021"
 description = "Minimal peer-to-peer gaming voice chat over Tailscale with unlimited soundboard and corner sticker overlay"
 
 [dependencies]
-tauri = { version = "2", features = ["protocol-asset"] }
+tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 tauri-plugin-notification = "2"
 cpal = "0.15"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "wav", "flac", "aac", "isomp4", "pcm"] }
@@ -18,6 +18,16 @@ rfd = "0.15"
 crossbeam-channel = "0.5"
 global-hotkey = "0.7"
 open = "5"
+
+# Screen capture (X11/Wayland screenshot path on Linux, DXGI/GDI on Windows)
+# and low-latency H.264 encode/decode for screen sharing.
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+xcap = "0.10"
+openh264 = "0.8"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# WASAPI loopback capture of the default render endpoint (system audio).
+wasapi = "0.28"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop"] }

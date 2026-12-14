@@ -10,6 +10,8 @@ pub const MAX_STICKER_BYTES: u64 = 10 * 1024 * 1024;
 pub enum AudioKind {
     Voice = 0,
     Soundboard = 1,
+    /// System audio captured while screen-sharing (games, movies, tabs).
+    Screen = 2,
 }
 
 impl AudioKind {
@@ -17,6 +19,7 @@ impl AudioKind {
         match v {
             0 => Some(Self::Voice),
             1 => Some(Self::Soundboard),
+            2 => Some(Self::Screen),
             _ => None,
         }
     }
@@ -109,7 +112,41 @@ pub enum Packet {
     Ping { nonce: u64 },
     /// Response to a latency probe.
     Pong { nonce: u64 },
+    /// Screen-share presence: repeated on connect/toggle, UDP so loss is fine.
+    ScreenState {
+        sharing: bool,
+        video: bool,
+        width: u16,
+        height: u16,
+    },
+    /// One fragment of an H.264 access unit. Frames are fire-and-forget:
+    /// an incomplete frame is dropped whole when the next one arrives.
+    ScreenFrame {
+        frame_id: u32,
+        chunk_idx: u16,
+        total_chunks: u16,
+        keyframe: bool,
+        width: u16,
+        height: u16,
+        data: Vec<u8>,
+    },
+    /// Shared group-music control. `action` is one of the MUSIC_* constants.
+    MusicControl {
+        seq: u64,
+        action: u8,
+        video_id: String,
+        title: String,
+        position_ms: u64,
+        duration_ms: u64,
+        sent_at_ms: u64,
+    },
 }
+
+pub const MUSIC_LOAD: u8 = 0;
+pub const MUSIC_PLAY: u8 = 1;
+pub const MUSIC_PAUSE: u8 = 2;
+pub const MUSIC_SEEK: u8 = 3;
+pub const MUSIC_STOP: u8 = 4;
 
 fn write_str(buf: &mut Vec<u8>, s: &str, max_len: usize) {
     let bytes = s.as_bytes();
@@ -138,6 +175,12 @@ fn read_u32(data: &[u8], pos: &mut usize) -> Option<u32> {
 
 fn write_u64(buf: &mut Vec<u8>, v: u64) {
     buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn read_u16(data: &[u8], pos: &mut usize) -> Option<u16> {
+    let b = data.get(*pos..*pos + 2)?;
+    *pos += 2;
+    Some(u16::from_le_bytes([b[0], b[1]]))
 }
 
 fn read_u64(data: &[u8], pos: &mut usize) -> Option<u64> {
@@ -289,6 +332,56 @@ impl Packet {
                 buf.push(13);
                 write_u64(&mut buf, *nonce);
             }
+            Packet::ScreenState {
+                sharing,
+                video,
+                width,
+                height,
+            } => {
+                buf.push(14);
+                buf.push(u8::from(*sharing));
+                buf.push(u8::from(*video));
+                buf.extend_from_slice(&width.to_le_bytes());
+                buf.extend_from_slice(&height.to_le_bytes());
+            }
+            Packet::ScreenFrame {
+                frame_id,
+                chunk_idx,
+                total_chunks,
+                keyframe,
+                width,
+                height,
+                data,
+            } => {
+                buf.push(15);
+                write_u32(&mut buf, *frame_id);
+                buf.extend_from_slice(&chunk_idx.to_le_bytes());
+                buf.extend_from_slice(&total_chunks.to_le_bytes());
+                buf.push(u8::from(*keyframe));
+                buf.extend_from_slice(&width.to_le_bytes());
+                buf.extend_from_slice(&height.to_le_bytes());
+                let len = data.len().min(u16::MAX as usize) as u16;
+                buf.extend_from_slice(&len.to_le_bytes());
+                buf.extend_from_slice(&data[..len as usize]);
+            }
+            Packet::MusicControl {
+                seq,
+                action,
+                video_id,
+                title,
+                position_ms,
+                duration_ms,
+                sent_at_ms,
+            } => {
+                buf.push(16);
+                write_u64(&mut buf, *seq);
+                buf.push(*action);
+                write_str(&mut buf, video_id, 64);
+                write_str(&mut buf, title, 255);
+                write_u64(&mut buf, *position_ms);
+                write_u64(&mut buf, *duration_ms);
+                write_u64(&mut buf, *sent_at_ms);
+            }
         }
         buf
     }
@@ -408,6 +501,61 @@ impl Packet {
             13 => Some(Packet::Pong {
                 nonce: read_u64(bytes, &mut pos)?,
             }),
+            14 => {
+                let sharing = *bytes.get(pos)? != 0;
+                pos += 1;
+                let video = *bytes.get(pos)? != 0;
+                pos += 1;
+                let w = read_u16(bytes, &mut pos)?;
+                let h = read_u16(bytes, &mut pos)?;
+                Some(Packet::ScreenState {
+                    sharing,
+                    video,
+                    width: w,
+                    height: h,
+                })
+            }
+            15 => {
+                let frame_id = read_u32(bytes, &mut pos)?;
+                let chunk_idx = read_u16(bytes, &mut pos)?;
+                let total_chunks = read_u16(bytes, &mut pos)?;
+                let keyframe = *bytes.get(pos)? != 0;
+                pos += 1;
+                let width = read_u16(bytes, &mut pos)?;
+                let height = read_u16(bytes, &mut pos)?;
+                let len_b = bytes.get(pos..pos + 2)?;
+                pos += 2;
+                let len = u16::from_le_bytes([len_b[0], len_b[1]]) as usize;
+                let data = bytes.get(pos..pos + len)?.to_vec();
+                Some(Packet::ScreenFrame {
+                    frame_id,
+                    chunk_idx,
+                    total_chunks,
+                    keyframe,
+                    width,
+                    height,
+                    data,
+                })
+            }
+            16 => {
+                let seq = read_u64(bytes, &mut pos)?;
+                let action = *bytes.get(pos)?;
+                pos += 1;
+                let video_id = read_str(bytes, &mut pos)?;
+                let title = read_str(bytes, &mut pos)?;
+                let position_ms = read_u64(bytes, &mut pos)?;
+                let duration_ms = read_u64(bytes, &mut pos)?;
+                let sent_at_ms = read_u64(bytes, &mut pos)?;
+                Some(Packet::MusicControl {
+                    seq,
+                    action,
+                    video_id,
+                    title,
+                    position_ms,
+                    duration_ms,
+                    sent_at_ms,
+                })
+            }
             _ => None,
         }
     }
@@ -468,6 +616,30 @@ mod tests {
             },
             Packet::Ping { nonce: 0xDEAD_BEEF },
             Packet::Pong { nonce: 0xDEAD_BEEF },
+            Packet::ScreenState {
+                sharing: true,
+                video: true,
+                width: 1280,
+                height: 720,
+            },
+            Packet::ScreenFrame {
+                frame_id: 77,
+                chunk_idx: 1,
+                total_chunks: 3,
+                keyframe: true,
+                width: 1280,
+                height: 720,
+                data: vec![0x00, 0x00, 0x01, 0x67, 0xAA],
+            },
+            Packet::MusicControl {
+                seq: 9,
+                action: MUSIC_PLAY,
+                video_id: "dQw4w9WgXcQ".into(),
+                title: "a song".into(),
+                position_ms: 1234,
+                duration_ms: 213_000,
+                sent_at_ms: 1_700_000_000_000,
+            },
         ];
 
         for pkt in pkts {

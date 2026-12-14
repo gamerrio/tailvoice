@@ -1,5 +1,6 @@
 use crate::audio::{AudioShared, OutboundAudio, OutputResampler};
 use crate::codec::{ImaAdpcmState, FRAME_SAMPLES, TARGET_SAMPLE_RATE};
+use crate::protocol::AudioKind;
 use crossbeam_channel::Sender;
 use pipewire as pw;
 use pw::{properties::properties, spa};
@@ -421,4 +422,186 @@ fn serialize_audio_format(rate: Option<u32>, channels: Option<u32>) -> Vec<u8> {
     .unwrap()
     .0
     .into_inner()
+}
+
+/// Session handle for the system-audio (sink monitor) capture stream used
+/// by screen sharing. Dropping or stopping it tears the stream down.
+pub struct SystemAudioSession {
+    quit_tx: pw::channel::Sender<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SystemAudioSession {
+    pub fn stop(&mut self) {
+        let _ = self.quit_tx.send(());
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for SystemAudioSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct SystemCaptureState {
+    format: spa::param::audio::AudioInfoRaw,
+    frac_pos: f64,
+    prev_sample: f32,
+    frame_buf: Vec<f32>,
+    adpcm: ImaAdpcmState,
+    seq: u32,
+}
+
+/// Capture whatever is playing on the default output device (games,
+/// movies, browser tabs) and forward it as screen-audio frames. Uses
+/// PipeWire's `stream.capture.sink` property, which makes the session
+/// manager attach the capture stream to the default sink's monitor port.
+pub fn start_system_audio_capture(
+    net_tx: Sender<OutboundAudio>,
+) -> Result<SystemAudioSession, String> {
+    let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+    let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
+    let handle = thread::Builder::new()
+        .name("pipewire-system-audio".into())
+        .spawn(move || {
+            if let Err(e) = run_system_audio_loop(net_tx, quit_rx, ready_tx.clone()) {
+                let _ = ready_tx.try_send(Err(e));
+            }
+        })
+        .map_err(|e| format!("Failed to spawn system audio thread: {e}"))?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(SystemAudioSession {
+            quit_tx,
+            thread: Some(handle),
+        }),
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => Err("System audio thread died during startup".into()),
+    }
+}
+
+fn run_system_audio_loop(
+    net_tx: Sender<OutboundAudio>,
+    quit_rx: pw::channel::Receiver<()>,
+    ready_tx: Sender<Result<(), String>>,
+) -> Result<(), String> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)
+        .map_err(|e| format!("PipeWire MainLoop failed: {e}"))?;
+    let context = pw::context::ContextRc::new(&mainloop, None)
+        .map_err(|e| format!("PipeWire Context failed: {e}"))?;
+    let core = context
+        .connect_rc(None)
+        .map_err(|e| format!("PipeWire connect failed: {e}"))?;
+    let loop_quit = mainloop.clone();
+    let _quit_watch = quit_rx.attach(mainloop.loop_(), move |_| {
+        loop_quit.quit();
+    });
+
+    let mut cap_props = properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::MEDIA_ROLE => "Music",
+        *pw::keys::APP_NAME => "TailVoice",
+        *pw::keys::NODE_NAME => "TailVoice System Audio",
+    };
+    cap_props.insert("stream.capture.sink", "true");
+    let stream = pw::stream::StreamBox::new(&core, "TailVoice System Audio", cap_props)
+        .map_err(|e| format!("PipeWire system audio stream failed: {e}"))?;
+
+    let state = SystemCaptureState {
+        format: Default::default(),
+        frac_pos: 0.0,
+        prev_sample: 0.0,
+        frame_buf: Vec::with_capacity(FRAME_SAMPLES),
+        adpcm: ImaAdpcmState::default(),
+        seq: 0,
+    };
+    let _listener = stream
+        .add_local_listener_with_user_data(state)
+        .param_changed(|_, st, id, param| {
+            let Some(param) = param else { return };
+            if id != pw::spa::param::ParamType::Format.as_raw() {
+                return;
+            }
+            let Ok((mtype, msub)) = format_utils::parse_format(param) else {
+                return;
+            };
+            if mtype != MediaType::Audio || msub != MediaSubtype::Raw {
+                return;
+            }
+            let _ = st.format.parse(param);
+        })
+        .process(move |stream, st| {
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let datas = buffer.datas_mut();
+            if datas.is_empty() {
+                return;
+            }
+            let data = &mut datas[0];
+            let byte_len = data.chunk().size() as usize;
+            let Some(bytes) = data.data() else { return };
+            let usable = byte_len.min(bytes.len());
+            let channels = st.format.channels().max(1) as usize;
+            let in_rate = st.format.rate().max(8000);
+            let step = in_rate as f64 / TARGET_SAMPLE_RATE as f64;
+            let total_frames = (usable / 4) / channels;
+            for f in 0..total_frames {
+                let mut sum = 0.0_f32;
+                for c in 0..channels {
+                    let off = (f * channels + c) * 4;
+                    sum += f32::from_le_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                    ]);
+                }
+                let cur = (sum / channels as f32).clamp(-1.0, 1.0);
+                while st.frac_pos < 1.0 {
+                    let interp =
+                        st.prev_sample + (cur - st.prev_sample) * st.frac_pos as f32;
+                    st.frame_buf.push(interp);
+                    if st.frame_buf.len() >= FRAME_SAMPLES {
+                        let encoded = st.adpcm.encode_frame(&st.frame_buf);
+                        st.seq = st.seq.wrapping_add(1);
+                        let _ = net_tx.try_send(OutboundAudio {
+                            kind: AudioKind::Screen,
+                            seq: st.seq,
+                            adpcm: encoded,
+                        });
+                        st.frame_buf.clear();
+                    }
+                    st.frac_pos += step;
+                }
+                st.frac_pos -= 1.0;
+                st.prev_sample = cur;
+            }
+        })
+        .register()
+        .map_err(|e| format!("PipeWire system audio listener failed: {e}"))?;
+
+    let pod_bytes = serialize_audio_format(None, None);
+    let mut params = [Pod::from_bytes(&pod_bytes).unwrap()];
+    stream
+        .connect(
+            spa::utils::Direction::Input,
+            None,
+            pw::stream::StreamFlags::AUTOCONNECT
+                | pw::stream::StreamFlags::MAP_BUFFERS
+                | pw::stream::StreamFlags::RT_PROCESS,
+            &mut params,
+        )
+        .map_err(|e| format!("PipeWire system audio connect failed: {e}"))?;
+
+    let _ = ready_tx.send(Ok(()));
+    mainloop.run();
+    Ok(())
 }
